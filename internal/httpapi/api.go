@@ -79,6 +79,17 @@ type patientReq struct {
 	Version   int      `json:"version"`
 }
 
+type patientPatchReq struct {
+	Name      *string   `json:"name"`
+	Phone     *string   `json:"phone"`
+	Gender    *string   `json:"gender"`
+	BirthDate *string   `json:"birth_date"`
+	Notes     *string   `json:"notes"`
+	Status    *string   `json:"status"`
+	Tags      *[]string `json:"tags"`
+	Version   *int      `json:"version"`
+}
+
 func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
 	var req patientReq
 	if err := decode(r, &req); err != nil {
@@ -121,21 +132,47 @@ func (h *Handler) updatePatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	var req patientReq
+	var req patientPatchReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
+	if req.Version == nil {
+		writeErr(w, errs.Invalid("version is required"))
+		return
+	}
+	p, err := h.svc.Store().GetPatient(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	p := &domain.Patient{
-		ID: id, Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Status: req.Status, Tags: req.Tags, Version: req.Version,
-		UpdatedBy: operator(r),
+	if req.Name != nil {
+		p.Name = *req.Name
 	}
+	if req.Phone != nil {
+		p.Phone = *req.Phone
+	}
+	if req.Gender != nil {
+		p.Gender = *req.Gender
+	}
+	if req.BirthDate != nil {
+		bd, err := parseDate(*req.BirthDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		p.BirthDate = ptrTime(bd)
+	}
+	if req.Notes != nil {
+		p.Notes = *req.Notes
+	}
+	if req.Status != nil {
+		p.Status = *req.Status
+	}
+	if req.Tags != nil {
+		p.Tags = *req.Tags
+	}
+	p.Version, p.UpdatedBy = *req.Version, operator(r)
 	if err := h.svc.UpdatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
 		return
@@ -203,6 +240,18 @@ type planReq struct {
 	Version      int      `json:"version"`
 }
 
+type planPatchReq struct {
+	PatientID    *int64    `json:"patient_id"`
+	Name         *string   `json:"name"`
+	IntervalDays *int      `json:"interval_days"`
+	StartDate    *string   `json:"start_date"`
+	EndDate      *string   `json:"end_date"`
+	OwnerID      *string   `json:"owner_id"`
+	Notes        *string   `json:"notes"`
+	Tags         *[]string `json:"tags"`
+	Version      *int      `json:"version"`
+}
+
 func (h *Handler) createPlan(w http.ResponseWriter, r *http.Request) {
 	var req planReq
 	if err := decode(r, &req); err != nil {
@@ -243,17 +292,54 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	var req planReq
+	var req planPatchReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	plan, err := buildPlan(&req)
+	if req.Version == nil {
+		writeErr(w, errs.Invalid("version is required"))
+		return
+	}
+	plan, err := h.svc.Store().GetPlan(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	plan.ID = id
+	if req.PatientID != nil && *req.PatientID != plan.PatientID {
+		writeErr(w, errs.Validation("patient_id cannot be changed"))
+		return
+	}
+	if req.Name != nil {
+		plan.Name = *req.Name
+	}
+	if req.IntervalDays != nil {
+		plan.IntervalDays = *req.IntervalDays
+	}
+	if req.StartDate != nil {
+		plan.StartDate, err = parseDate(*req.StartDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if req.EndDate != nil {
+		plan.EndDate, err = parseDate(*req.EndDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if req.OwnerID != nil {
+		plan.OwnerID = *req.OwnerID
+	}
+	if req.Notes != nil {
+		plan.Notes = *req.Notes
+	}
+	if req.Tags != nil {
+		plan.Tags = *req.Tags
+	}
+	plan.Version = *req.Version
 	plan.UpdatedBy = operator(r)
 	if err := h.svc.UpdatePlan(r.Context(), plan); err != nil {
 		writeErr(w, err)
@@ -311,8 +397,16 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
-	from, _ := parseDate(q.Get("planned_from"))
-	to, _ := parseDate(q.Get("planned_to"))
+	from, err := parseDate(q.Get("planned_from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("planned_to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := domain.TaskFilter{
 		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,

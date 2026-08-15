@@ -18,6 +18,7 @@ const (
 	TaskPending   = "pending"
 	TaskCompleted = "completed"
 	TaskOverdue   = "overdue"
+	TaskCancelled = "cancelled"
 )
 
 const (
@@ -197,7 +198,7 @@ type Store interface {
 
 	CreatePlanWithTasks(ctx context.Context, plan *Plan, tasks []Task) error // transactional
 	GetPlan(ctx context.Context, id int64) (*Plan, error)
-	UpdatePlan(ctx context.Context, p *Plan) error
+	UpdatePlan(ctx context.Context, p *Plan, tasks []Task) error
 	ArchivePlan(ctx context.Context, id int64, version int, op string) error
 	ListPlans(ctx context.Context, f PlanFilter) ([]Plan, int, error)
 

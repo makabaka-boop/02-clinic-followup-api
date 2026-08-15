@@ -222,6 +222,150 @@ func TestStatsEndpoint(t *testing.T) {
 	}
 }
 
+func TestPatientPatchPreservesOmittedFieldsAndRejectsArchived(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "POST", "/api/patients", `{"name":"Patch Patient","phone":"13800138000","gender":"female","birth_date":"1990-02-03","notes":"keep","tags":["chronic"]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create patient: %d %s", w.Code, w.Body.String())
+	}
+	var created domain.Patient
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(created.ID), `{"name":"Renamed","version":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("patch patient: %d %s", w.Code, w.Body.String())
+	}
+	var patched domain.Patient
+	if err := json.Unmarshal(w.Body.Bytes(), &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.Status != domain.StatusActive || patched.Gender != "female" || patched.Notes != "keep" || patched.BirthDate == nil || len(patched.Tags) != 1 || patched.Tags[0] != "chronic" {
+		t.Fatalf("omitted fields changed: %+v", patched)
+	}
+
+	w = do(t, r, "POST", "/api/patients/"+itoa(created.ID)+"/archive?version="+itoaI(patched.Version), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive patient: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(created.ID), `{"name":"Revived","version":2}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected archived patient conflict, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPlanPatchReschedulesTasksAndUpdatesOwnerAndTags(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	w := do(t, r, "POST", "/api/plans", `{"patient_id":`+itoa(pid)+`,"name":"Schedule","interval_days":3,"start_date":"2026-06-16","end_date":"2026-06-22","owner_id":"dr1","tags":["old"]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), `{"interval_days":2,"start_date":"2026-06-17","end_date":"2026-06-21","owner_id":"dr2","tags":["priority","remote"],"version":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("patch plan: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Status != domain.StatusActive || plan.PatientID != pid || plan.CreatedAt.IsZero() || plan.CreatedBy != "tester" {
+		t.Fatalf("plan response lost persisted fields: %+v", plan)
+	}
+
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2&tags=priority,remote", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("list updated tasks: %d %s", w.Code, w.Body.String())
+	}
+	var page struct {
+		Data  []domain.Task `json:"data"`
+		Total int           `json:"total"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	wantDates := []string{"2026-06-17", "2026-06-19", "2026-06-21"}
+	if page.Total != len(wantDates) || len(page.Data) != len(wantDates) {
+		t.Fatalf("updated task count=%d data=%d, want %d: %s", page.Total, len(page.Data), len(wantDates), w.Body.String())
+	}
+	for i, task := range page.Data {
+		if got := task.PlannedDate.Format("2006-01-02"); got != wantDates[i] || task.OwnerID != "dr2" || len(task.Tags) != 2 {
+			t.Fatalf("task %d not synchronized: %+v", i, task)
+		}
+	}
+
+	for _, query := range []string{"planned_from=bad", "planned_to=2026-99-01"} {
+		w = do(t, r, "GET", "/api/tasks?"+query, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("query %q: expected 400, got %d: %s", query, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestRetryChainTagsDatesRecordsAndTransferAudit(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	w := do(t, r, "POST", "/api/plans", `{"patient_id":`+itoa(pid)+`,"name":"Retry","interval_days":7,"start_date":"2026-06-16","end_date":"2026-06-16","owner_id":"dr1","tags":["call","priority"]}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create retry plan: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1&tags=call,priority", "")
+	var tasksPage struct {
+		Data []domain.Task `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &tasksPage); err != nil || len(tasksPage.Data) != 1 {
+		t.Fatalf("load root task: err=%v body=%s", err, w.Body.String())
+	}
+	root := tasksPage.Data[0]
+
+	w = do(t, r, "POST", "/api/tasks/"+itoa(root.ID)+"/complete", `{"result":"no_answer","contact_method":"phone","retry_date":"2026-06-20","version":0}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("first retry: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/tasks?retry_only=true&planned_to=2026-06-20&tags=call,priority", "")
+	if err := json.Unmarshal(w.Body.Bytes(), &tasksPage); err != nil || len(tasksPage.Data) != 1 {
+		t.Fatalf("retry end-date/tag filter: err=%v body=%s", err, w.Body.String())
+	}
+	firstRetry := tasksPage.Data[0]
+	w = do(t, r, "POST", "/api/tasks/"+itoa(firstRetry.ID)+"/complete", `{"result":"no_answer","contact_method":"phone","retry_date":"2026-06-21","version":0}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("second retry: %d %s", w.Code, w.Body.String())
+	}
+
+	w = do(t, r, "GET", "/api/tasks?retry_only=true&planned_to=2026-06-21&tags=call,priority", "")
+	if err := json.Unmarshal(w.Body.Bytes(), &tasksPage); err != nil || len(tasksPage.Data) != 2 {
+		t.Fatalf("load retry tasks: err=%v body=%s", err, w.Body.String())
+	}
+	secondRetry := tasksPage.Data[1]
+	w = do(t, r, "GET", "/api/tasks/"+itoa(secondRetry.ID)+"/retry-chain", "")
+	var chain []domain.Task
+	if err := json.Unmarshal(w.Body.Bytes(), &chain); err != nil || len(chain) != 3 || chain[0].ID != root.ID {
+		t.Fatalf("complete retry chain: err=%v chain=%+v body=%s", err, chain, w.Body.String())
+	}
+
+	w = do(t, r, "GET", "/api/tasks/"+itoa(firstRetry.ID)+"/records", "")
+	var recordsPage struct {
+		Data []domain.Record `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &recordsPage); err != nil || len(recordsPage.Data) != 1 || recordsPage.Data[0].RetryDate == nil || recordsPage.Data[0].RetryDate.Format("2006-01-02") != "2026-06-21" {
+		t.Fatalf("retry_date not persisted: err=%v body=%s", err, w.Body.String())
+	}
+
+	w = do(t, r, "POST", "/api/tasks/"+itoa(secondRetry.ID)+"/reassign", `{"to_owner_id":"dr2","reason":"coverage","version":0}`)
+	var transfer domain.TransferLog
+	if err := json.Unmarshal(w.Body.Bytes(), &transfer); err != nil || w.Code != http.StatusOK || transfer.FromOwnerID != "dr1" || transfer.ToOwnerID != "dr2" {
+		t.Fatalf("transfer audit incorrect: code=%d err=%v transfer=%+v body=%s", w.Code, err, transfer, w.Body.String())
+	}
+}
+
 func TestHealthEndpoints(t *testing.T) {
 	h, _ := newAPI(t)
 	r := h.Router()

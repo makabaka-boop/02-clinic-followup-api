@@ -147,3 +147,94 @@ func TestPGBatchOverdueAndStats(t *testing.T) {
 		t.Fatalf("stats wrong: %+v", st)
 	}
 }
+
+func TestPGPlanUpdateAndRetryRegression(t *testing.T) {
+	s, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	patient := &domain.Patient{Name: "Regression", Phone: "13800138000", Status: domain.StatusActive, Tags: []string{"patient-tag"}}
+	if err := s.CreatePatient(ctx, patient); err != nil {
+		t.Fatal(err)
+	}
+	patients, _, err := s.ListPatients(ctx, domain.PatientFilter{Page: 1, PerPage: 20})
+	if err != nil || len(patients) != 1 || len(patients[0].Tags) != 1 || patients[0].Tags[0] != "patient-tag" {
+		t.Fatalf("patient list tags: err=%v patients=%+v", err, patients)
+	}
+
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	plan := &domain.Plan{
+		PatientID: patient.ID, Name: "Before", IntervalDays: 2,
+		StartDate: start, EndDate: start.AddDate(0, 0, 4), OwnerID: "dr1",
+		Status: domain.StatusActive, Tags: []string{"old-a", "old-b"},
+	}
+	generated := []domain.Task{
+		{PlannedDate: start, Status: domain.TaskPending},
+		{PlannedDate: start.AddDate(0, 0, 2), Status: domain.TaskPending},
+		{PlannedDate: start.AddDate(0, 0, 4), Status: domain.TaskPending},
+	}
+	if err := s.CreatePlanWithTasks(ctx, plan, generated); err != nil {
+		t.Fatal(err)
+	}
+	plans, _, err := s.ListPlans(ctx, domain.PlanFilter{Page: 1, PerPage: 20})
+	if err != nil || len(plans) != 1 || len(plans[0].Tags) != 2 {
+		t.Fatalf("plan list tags: err=%v plans=%+v", err, plans)
+	}
+	if _, total, err := s.ListTasks(ctx, domain.TaskFilter{Tags: []string{"old-a", "missing"}}); err != nil || total != 0 {
+		t.Fatalf("multi-tag filter must match all tags: total=%d err=%v", total, err)
+	}
+
+	plan.Name = "After"
+	plan.OwnerID = "dr2"
+	plan.StartDate = start.AddDate(0, 0, 1)
+	plan.EndDate = start.AddDate(0, 0, 5)
+	plan.Tags = []string{"new-a", "new-b"}
+	rescheduled := []domain.Task{
+		{PlannedDate: plan.StartDate, Status: domain.TaskPending},
+		{PlannedDate: plan.StartDate.AddDate(0, 0, 2), Status: domain.TaskPending},
+		{PlannedDate: plan.StartDate.AddDate(0, 0, 4), Status: domain.TaskPending},
+	}
+	if err := s.UpdatePlan(ctx, plan, rescheduled); err != nil {
+		t.Fatalf("update plan: %v", err)
+	}
+	tasks, total, err := s.ListTasks(ctx, domain.TaskFilter{OwnerID: "dr2", Tags: []string{"new-a", "new-b"}, Page: 1, PerPage: 20})
+	if err != nil || total != 3 || len(tasks) != 3 {
+		t.Fatalf("rescheduled tasks: total=%d err=%v tasks=%+v", total, err, tasks)
+	}
+	for i, task := range tasks {
+		if !task.PlannedDate.Equal(rescheduled[i].PlannedDate) {
+			t.Fatalf("task %d date=%s want=%s", i, task.PlannedDate, rescheduled[i].PlannedDate)
+		}
+	}
+
+	retryDate := start.AddDate(0, 0, 10)
+	record := &domain.Record{Result: domain.ResultNoAnswer, ContactMethod: "phone"}
+	if err := s.CompleteTaskWithOutcome(ctx, tasks[0].ID, tasks[0].Version, record, &retryDate); err != nil {
+		t.Fatalf("create first retry: %v", err)
+	}
+	retries, total, err := s.ListTasks(ctx, domain.TaskFilter{RetryOnly: true, PlannedTo: retryDate, Tags: []string{"new-a", "new-b"}, Page: 1, PerPage: 20})
+	if err != nil || total != 1 || len(retries) != 1 {
+		t.Fatalf("retry end date and inherited tags: total=%d err=%v retries=%+v", total, err, retries)
+	}
+	records, err := s.ListRecords(ctx, tasks[0].ID)
+	if err != nil || len(records) != 1 || records[0].RetryDate == nil || !records[0].RetryDate.Equal(retryDate) {
+		t.Fatalf("persist retry_date: err=%v records=%+v", err, records)
+	}
+
+	secondRetryDate := retryDate.AddDate(0, 0, 1)
+	if err := s.CompleteTaskWithOutcome(ctx, retries[0].ID, retries[0].Version, &domain.Record{Result: domain.ResultNoAnswer, ContactMethod: "phone"}, &secondRetryDate); err != nil {
+		t.Fatalf("create second retry: %v", err)
+	}
+	retries, total, err = s.ListTasks(ctx, domain.TaskFilter{RetryOnly: true, PlannedTo: secondRetryDate, Tags: []string{"new-a", "new-b"}, Page: 1, PerPage: 20})
+	if err != nil || total != 2 || len(retries) != 2 {
+		t.Fatalf("load retry chain tasks: total=%d err=%v retries=%+v", total, err, retries)
+	}
+	chain, err := s.ListRetryChain(ctx, retries[1].ID)
+	if err != nil || len(chain) != 3 || chain[0].ID != tasks[0].ID {
+		t.Fatalf("full retry chain: err=%v chain=%+v", err, chain)
+	}
+	transfer, err := s.ReassignTask(ctx, retries[1].ID, retries[1].Version, "dr3", "coverage", "tester")
+	if err != nil || transfer.FromOwnerID != "dr2" || transfer.ToOwnerID != "dr3" {
+		t.Fatalf("transfer audit: err=%v transfer=%+v", err, transfer)
+	}
+}
