@@ -14,6 +14,10 @@ const (
 	CodeNotFound   = "not_found"
 	CodeConflict   = "conflict"
 	CodeInternal   = "internal_error"
+	// Plan-change aliases keep the public error taxonomy explicit while
+	// retaining the existing HTTP semantics for validation and conflicts.
+	CodePlanChangeConflict   = CodeConflict
+	CodeChangeReasonRequired = CodeValidation
 )
 
 type AppError struct {
