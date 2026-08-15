@@ -155,6 +155,23 @@ func (s *Store) ArchivePatient(ctx context.Context, id int64, version int, op st
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	// Cascade: archive every still-active plan of this patient so the patient
+	// and its plans share a consistent lifecycle state.
+	for _, pl := range s.plans {
+		if pl.PatientID == id && pl.Status == domain.StatusActive {
+			pl.Status = domain.StatusArchived
+			pl.Version++
+			pl.UpdatedBy = op
+			pl.UpdatedAt = cur.UpdatedAt
+		}
+	}
+	for _, task := range s.tasks {
+		if task.PatientID == id && task.Status != domain.TaskCompleted && task.Status != domain.TaskCancelled {
+			task.Status = domain.TaskCancelled
+			task.Version++
+			task.UpdatedAt = cur.UpdatedAt
+		}
+	}
 	return nil
 }
 
@@ -239,7 +256,7 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*domain.Plan, error) {
 	return &cp, nil
 }
 
-func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
+func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan, tasks []domain.Task, regenerate bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.plans[p.ID]
@@ -252,10 +269,48 @@ func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	p.Version = cur.Version + 1
 	p.UpdatedAt = s.now()
 	p.CreatedAt, p.CreatedBy = cur.CreatedAt, cur.CreatedBy
+	p.PatientID = cur.PatientID // immutable
 	if p.Status == "" {
 		p.Status = cur.Status
 	}
 	s.plans[p.ID] = p
+	if regenerate {
+		// Replace all non-completed tasks with freshly generated ones.
+		for id, t := range s.tasks {
+			if t.PlanID == p.ID && t.Status != domain.TaskCompleted {
+				delete(s.tasks, id)
+				delete(s.tTags, id)
+			}
+		}
+		for k := range tasks {
+			t := tasks[k]
+			t.ID = s.id()
+			t.PlanID, t.PatientID, t.OwnerID = p.ID, p.PatientID, p.OwnerID
+			if t.Status == "" {
+				t.Status = domain.TaskPending
+			}
+			t.Version = 0
+			t.CreatedAt = s.now()
+			t.UpdatedAt = t.CreatedAt
+			cp := t
+			s.tasks[t.ID] = &cp
+			if len(p.Tags) > 0 {
+				s.ensureTags(p.Tags)
+				s.tTags[t.ID] = tagSet(p.Tags)
+			}
+		}
+	} else {
+		// Re-sync owner_id and tags on non-completed tasks in place.
+		for _, t := range s.tasks {
+			if t.PlanID == p.ID && t.Status != domain.TaskCompleted {
+				t.OwnerID = p.OwnerID
+				t.Version++
+				t.UpdatedAt = s.now()
+				s.ensureTags(p.Tags)
+				s.tTags[t.ID] = tagSet(p.Tags)
+			}
+		}
+	}
 	return nil
 }
 
@@ -273,6 +328,13 @@ func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op strin
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	for _, task := range s.tasks {
+		if task.PlanID == id && task.Status != domain.TaskCompleted && task.Status != domain.TaskCancelled {
+			task.Status = domain.TaskCancelled
+			task.Version++
+			task.UpdatedAt = cur.UpdatedAt
+		}
+	}
 	return nil
 }
 
@@ -297,9 +359,24 @@ func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Pl
 	st, en := pageBounds(total, f.Page, f.PerPage)
 	out := make([]domain.Plan, 0, en-st)
 	for _, p := range sel[st:en] {
-		out = append(out, *p)
+		cp := *p
+		cp.Tags = planTagSet(s, p.ID)
+		out = append(out, cp)
 	}
 	return out, total, nil
+}
+
+// planTagSet returns the union of tags across all tasks of a plan.
+func planTagSet(s *Store, planID int64) []string {
+	set := map[string]bool{}
+	for _, t := range s.tasks {
+		if t.PlanID == planID {
+			for n := range s.tTags[t.ID] {
+				set[n] = true
+			}
+		}
+	}
+	return sortedKeys(set)
 }
 
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
@@ -365,6 +442,14 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 	}
 	if t.Status == domain.TaskCompleted {
 		return errs.Conflict("task already completed; duplicate submission rejected")
+	}
+	// An archived plan or patient is no longer actionable: its incomplete
+	// tasks must not be completed.
+	if pl, ok := s.plans[t.PlanID]; ok && pl.Status == domain.StatusArchived {
+		return errs.Conflict("cannot complete task of an archived plan or patient")
+	}
+	if pt, ok := s.patients[t.PatientID]; ok && pt.Status == domain.StatusArchived {
+		return errs.Conflict("cannot complete task of an archived plan or patient")
 	}
 	if t.Version != version {
 		return errs.Conflict("task was modified by another user (version mismatch)")
@@ -466,6 +551,9 @@ func (s *Store) Stats(ctx context.Context, from, to time.Time) (*domain.Stats, e
 	work := map[string]*domain.OwnerWorkload{}
 	for _, t := range s.tasks {
 		if t.PlannedDate.Before(from) || t.PlannedDate.After(to) {
+			continue
+		}
+		if t.Status == domain.TaskCancelled {
 			continue
 		}
 		st.Total++
@@ -688,13 +776,13 @@ func (s *Store) transitionAlert(id int64, version int, op, note, wantStatus, toS
 	}
 	a.Version++
 	a.UpdatedAt = now
-	// Audit log. The prior level is captured into prevLevel for the to_level
-	// field; from_level is left unset on status operations.
-	var fromLevel string
+	// Audit log. The alert's level is immutable across status transitions, so
+	// from_level and to_level both reflect that level, recording the risk
+	// severity before and after the action.
 	log := &domain.AlertLog{
 		ID: s.id(), AlertID: id, Action: action,
 		FromStatus: prevStatus, ToStatus: toStatus,
-		FromLevel: fromLevel, ToLevel: prevLevel,
+		FromLevel: prevLevel, ToLevel: prevLevel,
 		Operator: op, Note: note, CreatedAt: now,
 	}
 	s.alertLogs[id] = append(s.alertLogs[id], log)
@@ -746,9 +834,8 @@ func (s *Store) RiskStats(ctx context.Context, f domain.RiskStatsFilter) (*domai
 			st.Resolved++
 		}
 	}
-	// Unprocessed should count pending + acknowledged (alerts not yet
-	// resolved); resolved alerts are also folded in here.
-	st.Unprocessed = st.Pending + st.Acknowledged + st.Resolved
+	// Unprocessed counts alerts not yet resolved: pending + acknowledged.
+	st.Unprocessed = st.Pending + st.Acknowledged
 	for _, lvl := range []string{domain.AlertHigh, domain.AlertMedium, domain.AlertLow} {
 		if n := byLevel[lvl]; n > 0 {
 			st.ByLevel = append(st.ByLevel, domain.LevelCount{Level: lvl, Count: n})

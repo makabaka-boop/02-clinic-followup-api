@@ -3,8 +3,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -15,6 +17,10 @@ import (
 	"clinic-followup-api/internal/errs"
 	"clinic-followup-api/internal/service"
 )
+
+// maxBodyBytes bounds how much of a request body is read into memory before
+// decoding. It exists to reject unbounded payloads early.
+const maxBodyBytes = 1 << 20 // 1 MiB
 
 type Handler struct {
 	svc *service.Service
@@ -74,14 +80,14 @@ func (h *Handler) ready(w http.ResponseWriter, r *http.Request) {
 }
 
 type patientReq struct {
-	Name      string   `json:"name"`
-	Phone     string   `json:"phone"`
-	Gender    string   `json:"gender"`
-	BirthDate string   `json:"birth_date"`
-	Notes     string   `json:"notes"`
-	Status    string   `json:"status"`
-	Tags      []string `json:"tags"`
-	Version   int      `json:"version"`
+	Name      string    `json:"name"`
+	Phone     string    `json:"phone"`
+	Gender    *string   `json:"gender,omitempty"`
+	BirthDate *string   `json:"birth_date,omitempty"`
+	Notes     *string   `json:"notes,omitempty"`
+	Status    *string   `json:"status,omitempty"`
+	Tags      *[]string `json:"tags,omitempty"`
+	Version   int       `json:"version"`
 }
 
 func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
@@ -90,14 +96,21 @@ func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
 	p := &domain.Patient{
-		Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Tags: req.Tags, CreatedBy: operator(r), UpdatedBy: operator(r),
+		Name: req.Name, Phone: req.Phone,
+		Notes: ptrStr(req.Notes), Tags: ptrSlice(req.Tags),
+		CreatedBy: operator(r), UpdatedBy: operator(r),
+	}
+	if req.Gender != nil {
+		p.Gender = *req.Gender
+	}
+	if req.BirthDate != nil {
+		bd, err := parseDate(*req.BirthDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		p.BirthDate = ptrTime(bd)
 	}
 	if err := h.svc.CreatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
@@ -142,21 +155,50 @@ func (h *Handler) updatePatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
+	// PATCH is a partial update: fields absent from the request body are
+	// preserved from the current patient. Only fields whose keys are present
+	// are overwritten (an explicit empty value clears the field).
+	cur, err := h.svc.Store().GetPatient(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	p := &domain.Patient{
-		ID: id, Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Status: req.Status, Tags: req.Tags, Version: req.Version,
-		UpdatedBy: operator(r),
+		ID: id, Name: req.Name, Phone: req.Phone,
+		Status: cur.Status, Gender: cur.Gender, BirthDate: cur.BirthDate,
+		Notes: cur.Notes, Tags: cur.Tags, Version: req.Version,
+		CreatedAt: cur.CreatedAt, CreatedBy: cur.CreatedBy, UpdatedBy: operator(r),
+	}
+	if req.Gender != nil {
+		p.Gender = *req.Gender
+	}
+	if req.BirthDate != nil {
+		bd, err := parseDate(*req.BirthDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		p.BirthDate = ptrTime(bd)
+	}
+	if req.Notes != nil {
+		p.Notes = *req.Notes
+	}
+	if req.Tags != nil {
+		p.Tags = *req.Tags
+	}
+	if req.Status != nil {
+		p.Status = *req.Status
 	}
 	if err := h.svc.UpdatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, p)
+	fresh, err := h.svc.Store().GetPatient(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, fresh)
 }
 
 func (h *Handler) archivePatient(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +317,14 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, plan)
+	// Return the freshly loaded plan so status, patient_id, audit fields and
+	// tags reflect the persisted state rather than the partial request body.
+	fresh, err := h.svc.Store().GetPlan(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, fresh)
 }
 
 func (h *Handler) listPlans(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +378,10 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	page, perPage := pagination(r)
 	from, _ := parseDate(q.Get("planned_from"))
 	to, _ := parseDate(q.Get("planned_to"))
+	if err := validateDateRange(from, to); err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := domain.TaskFilter{
 		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
@@ -379,6 +432,11 @@ func (h *Handler) listRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// A 404 for a missing task is more correct than an empty 200 list.
+	if _, err := h.svc.Store().GetTask(r.Context(), id); err != nil {
+		writeErr(w, err)
+		return
+	}
 	items, err := h.svc.Store().ListRecords(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
@@ -419,6 +477,10 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	if from.IsZero() || to.IsZero() {
 		writeErr(w, errs.Invalid("from and to query parameters are required (YYYY-MM-DD)"))
+		return
+	}
+	if err := validateDateRange(from, to); err != nil {
+		writeErr(w, err)
 		return
 	}
 	st, err := h.svc.Store().Stats(r.Context(), from, to)
@@ -538,6 +600,15 @@ func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	if err := validateDateRange(from, to); err != nil {
+		writeErr(w, err)
+		return
+	}
+	// to=YYYY-MM-DD means "through the end of that day"; extend it so alerts
+	// created after midnight on the end date are included.
+	if !to.IsZero() {
+		to = to.AddDate(0, 0, 1).Add(-time.Nanosecond)
+	}
 	f := domain.AlertFilter{
 		PatientID: int64(atoiDefault(q.Get("patient_id"), 0)),
 		TaskID:    int64(atoiDefault(q.Get("task_id"), 0)),
@@ -569,6 +640,11 @@ func (h *Handler) getAlert(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listAlertLogs(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r)
 	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	// A 404 for a missing alert is more correct than an empty 200 list.
+	if _, err := h.svc.Store().GetAlert(r.Context(), id); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -643,6 +719,10 @@ func (h *Handler) riskStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	if err := validateDateRange(from, to); err != nil {
+		writeErr(w, err)
+		return
+	}
 	if !to.IsZero() {
 		to = to.AddDate(0, 0, 1).Add(-time.Nanosecond)
 	}
@@ -662,10 +742,26 @@ func decode(r *http.Request, v any) error {
 	if r.Body == nil {
 		return errs.Invalid("request body is required")
 	}
-	dec := json.NewDecoder(r.Body)
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		return errs.Invalid("invalid JSON body: %v", err)
+	}
+	if len(data) > maxBodyBytes {
+		return errs.Invalid("request body too large")
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return errs.Invalid("request body is required")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return errs.Invalid("invalid JSON body: %v", err)
+	}
+	// Reject trailing content after the first JSON value: a second top-level
+	// object decodes cleanly, anything else fails with a non-io.EOF error.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errs.Invalid("request body must contain a single JSON object")
 	}
 	return nil
 }
@@ -727,6 +823,15 @@ func parseDate(s string) (time.Time, error) {
 	return time.Time{}, errs.Invalid("invalid date %q (use YYYY-MM-DD)", s)
 }
 
+// validateDateRange returns a validation error when both bounds are set and the
+// start is later than the end. It is applied before any end-of-day adjustment.
+func validateDateRange(from, to time.Time) error {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return errs.Validation("from date must not be later than to date")
+	}
+	return nil
+}
+
 func parseTags(s string) []string {
 	var tags []string
 	for _, t := range strings.Split(s, ",") {
@@ -750,6 +855,20 @@ func ptrTime(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
+}
+
+func ptrStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func ptrSlice(s *[]string) []string {
+	if s == nil {
+		return nil
+	}
+	return *s
 }
 
 func logMiddleware(next http.Handler) http.Handler {

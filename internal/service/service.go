@@ -98,10 +98,51 @@ func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	if err := validatePlan(p); err != nil {
 		return err
 	}
+	cur, err := s.store.GetPlan(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Status == domain.StatusArchived {
+		return errs.Conflict("plan is archived; cannot update")
+	}
+	// Treat omitted dates as "keep current" so a partial body does not corrupt
+	// the schedule (a zero date would otherwise look like a schedule change).
+	if p.StartDate.IsZero() {
+		p.StartDate = cur.StartDate
+	}
+	if p.EndDate.IsZero() {
+		p.EndDate = cur.EndDate
+	}
 	if p.EndDate.Before(p.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
-	return s.store.UpdatePlan(ctx, p)
+	// patient_id is immutable and lifecycle status is managed by the archive
+	// endpoint; carry both over from the current plan so the store always
+	// receives a fully-populated plan.
+	p.PatientID = cur.PatientID
+	p.Status = cur.Status
+	p.CreatedAt = cur.CreatedAt
+	p.CreatedBy = cur.CreatedBy
+	// Regenerate the pending task set when schedule-relevant fields change so
+	// existing tasks pick up the new owner, planned dates and tags. When only
+	// the name, notes or tags change, the store reconciles owner/tags in place
+	// and preserves task identities.
+	regenerate := cur.OwnerID != p.OwnerID ||
+		!truncateDate(cur.StartDate).Equal(truncateDate(p.StartDate)) ||
+		!truncateDate(cur.EndDate).Equal(truncateDate(p.EndDate)) ||
+		cur.IntervalDays != p.IntervalDays
+	var tasks []domain.Task
+	if regenerate {
+		tasks = GenerateTasks(p)
+		if len(tasks) == 0 {
+			return errs.Validation("plan produces no tasks; check date range and interval")
+		}
+		if len(tasks) > domain.MaxGeneratedTasks {
+			return errs.Validation("plan generates %d tasks, exceeding the limit of %d", len(tasks), domain.MaxGeneratedTasks)
+		}
+	}
+	p.Tags = normaliseTags(p.Tags)
+	return s.store.UpdatePlan(ctx, p, tasks, regenerate)
 }
 
 func validatePlan(p *domain.Plan) error {

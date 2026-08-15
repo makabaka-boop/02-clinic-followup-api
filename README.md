@@ -276,7 +276,8 @@ curl -s -X POST localhost:8102/api/alerts/1/resolve \
 # 风险统计（患者/日期范围）
 curl -s 'localhost:8102/api/risk-stats?patient_id=1&from=2026-06-01&to=2026-06-30'
 # -> {"patient_id":1,"total":3,"pending":1,"acknowledged":1,"resolved":1,
-#     "unprocessed":3,"by_level":[{"level":"high","count":1},...]}
+#     "unprocessed":2,"by_level":[{"level":"high","count":1},...]}
+# unprocessed = pending + acknowledged（不含已解决）
 ```
 
 ### 标签

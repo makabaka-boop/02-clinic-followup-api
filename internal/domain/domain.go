@@ -18,6 +18,7 @@ const (
 	TaskPending   = "pending"
 	TaskCompleted = "completed"
 	TaskOverdue   = "overdue"
+	TaskCancelled = "cancelled"
 )
 
 // Alert severity levels.
@@ -312,7 +313,14 @@ type Store interface {
 
 	CreatePlanWithTasks(ctx context.Context, plan *Plan, tasks []Task) error // transactional
 	GetPlan(ctx context.Context, id int64) (*Plan, error)
-	UpdatePlan(ctx context.Context, p *Plan) error
+	// UpdatePlan transactionally updates the plan row (optimistic version +
+	// active-status check) and reconciles its pending tasks. When regenerate is
+	// true, all non-completed tasks are replaced by the freshly generated
+	// pending tasks in `tasks` (new owner, schedule and tags); completed tasks
+	// are preserved. When false, the plan row is updated and the owner_id and
+	// tags of the non-completed tasks are re-synced to the plan's new values,
+	// preserving their identities.
+	UpdatePlan(ctx context.Context, p *Plan, tasks []Task, regenerate bool) error
 	ArchivePlan(ctx context.Context, id int64, version int, op string) error
 	ListPlans(ctx context.Context, f PlanFilter) ([]Plan, int, error)
 

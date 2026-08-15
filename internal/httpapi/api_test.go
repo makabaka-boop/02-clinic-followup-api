@@ -491,3 +491,481 @@ func TestMetricRuleValidationHTTP(t *testing.T) {
 		t.Fatalf("expected 422 missing thresholds, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// --- regression tests for the confirmed follow-up API issues ---------------
+
+// Issue: PATCH with only name+phone used to clear status, gender, birth_date,
+// notes and tags. They must now be preserved.
+func TestPatientPatchPreservesOmittedFields(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	id := createPatient(t, r)
+
+	// Round-trip the created patient to capture its full state, then enrich it
+	// with gender/birth_date/notes/tags via a PATCH carrying all fields.
+	body := `{"name":"Zhang San","phone":"13800138000","gender":"male",` +
+		`"birth_date":"1980-05-05","notes":"diabetic","tags":["diabetes","hypertension"],"version":0}`
+	w := do(t, r, "PATCH", "/api/patients/"+itoa(id), body)
+	if w.Code != 200 {
+		t.Fatalf("enrich patch: %d %s", w.Code, w.Body.String())
+	}
+
+	// Now PATCH only name+phone+version: every other field must be preserved.
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"name":"Zhang San Updated","phone":"13900139000","version":1}`)
+	if w.Code != 200 {
+		t.Fatalf("partial patch: %d %s", w.Code, w.Body.String())
+	}
+	p := domain.Patient{}
+	json.Unmarshal(w.Body.Bytes(), &p)
+	if p.Status != domain.StatusActive {
+		t.Errorf("status=%s want active", p.Status)
+	}
+	if p.Gender != "male" {
+		t.Errorf("gender=%s want male (should be preserved)", p.Gender)
+	}
+	if p.BirthDate == nil || p.BirthDate.Format("2006-01-02") != "1980-05-05" {
+		t.Errorf("birth_date=%v want 1980-05-05", p.BirthDate)
+	}
+	if p.Notes != "diabetic" {
+		t.Errorf("notes=%q want diabetic (should be preserved)", p.Notes)
+	}
+	if len(p.Tags) != 2 || p.Tags[0] != "diabetes" || p.Tags[1] != "hypertension" {
+		t.Errorf("tags=%v want [diabetes hypertension]", p.Tags)
+	}
+
+	// A targeted PATCH changes only the supplied keys; omitted keys are kept.
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"name":"ZS","phone":"13900139000","gender":"female","tags":["onlytag"],"version":2}`)
+	if w.Code != 200 {
+		t.Fatalf("targeted patch: %d %s", w.Code, w.Body.String())
+	}
+	p = domain.Patient{}
+	json.Unmarshal(w.Body.Bytes(), &p)
+	if p.Gender != "female" {
+		t.Errorf("gender=%s want female (should be updated)", p.Gender)
+	}
+	if len(p.Tags) != 1 || p.Tags[0] != "onlytag" {
+		t.Errorf("tags=%v want [onlytag] (should be replaced)", p.Tags)
+	}
+	if p.BirthDate == nil || p.BirthDate.Format("2006-01-02") != "1980-05-05" {
+		t.Errorf("birth_date=%v want 1980-05-05 (should be preserved)", p.BirthDate)
+	}
+	if p.Notes != "diabetic" {
+		t.Errorf("notes=%q want diabetic (should be preserved)", p.Notes)
+	}
+	if p.Status != domain.StatusActive {
+		t.Errorf("status=%s want active", p.Status)
+	}
+
+	// Explicitly clearing tags with an empty array works.
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"name":"ZS","phone":"13900139000","tags":[],"version":3}`)
+	if w.Code != 200 {
+		t.Fatalf("clear tags patch: %d %s", w.Code, w.Body.String())
+	}
+	p = domain.Patient{}
+	json.Unmarshal(w.Body.Bytes(), &p)
+	if len(p.Tags) != 0 {
+		t.Errorf("tags=%v want [] (should be cleared)", p.Tags)
+	}
+}
+
+// Issue: a request body with two consecutive JSON objects must be rejected
+// rather than silently accepting the first.
+func TestJSONBodyRejectsTrailingContent(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"two objects", `{"name":"x","phone":"13800138000"}{"name":"y","phone":"13800138000"}`},
+		{"trailing garbage", `{"name":"x","phone":"13800138000"}garbage`},
+		{"trailing number", `{"name":"x","phone":"13800138000"}123`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := do(t, r, "POST", "/api/patients", c.body)
+			if w.Code != 400 {
+				t.Fatalf("expected 400 for trailing content, got %d: %s", w.Code, w.Body.String())
+			}
+			// No patient should have been created.
+			w = do(t, r, "GET", "/api/patients", "")
+			var pg domain.Page
+			json.Unmarshal(w.Body.Bytes(), &pg)
+			if pg.Total != 0 {
+				t.Fatalf("expected no patients created, got %d", pg.Total)
+			}
+		})
+	}
+}
+
+// Issue: date-range endpoints accepted from>to and silently returned empty
+// results. They must now return a validation error.
+func TestDateRangeRejectsFromAfterTo(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	targets := []string{
+		"/api/stats?from=2026-06-30&to=2026-06-01",
+		"/api/risk-stats?patient_id=" + itoa(pid) + "&from=2026-06-30&to=2026-06-01",
+		"/api/alerts?from=2026-06-30&to=2026-06-01",
+		"/api/tasks?planned_from=2026-06-30&planned_to=2026-06-01",
+	}
+	for _, target := range targets {
+		w := do(t, r, "GET", target, "")
+		if w.Code != 422 {
+			t.Fatalf("GET %s: got %d, want 422: %s", target, w.Code, w.Body.String())
+		}
+		var resp map[string]map[string]any
+		json.Unmarshal(w.Body.Bytes(), &resp)
+		if resp["error"]["code"] != "validation" {
+			t.Fatalf("GET %s: unexpected error %s", target, w.Body.String())
+		}
+	}
+}
+
+// Issue: querying records of a non-existent task (or logs of a non-existent
+// alert) returned an empty 200 list instead of 404.
+func TestRecordsAndLogs404ForMissingResource(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "GET", "/api/tasks/999/records", "")
+	if w.Code != 404 {
+		t.Fatalf("records of missing task: got %d, want 404: %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/alerts/999/logs", "")
+	if w.Code != 404 {
+		t.Fatalf("logs of missing alert: got %d, want 404: %s", w.Code, w.Body.String())
+	}
+}
+
+// Issue: after archiving a patient, its plans must be archived too, and the
+// incomplete tasks of archived plans/patients must not be completable.
+func TestArchiveCascadeBlocksCompletion(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"Weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+
+	// Grab one pending task to attempt completion after archive.
+	var pg domain.Page
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	var task domain.Task
+	b, _ := json.Marshal(pg.Data.([]any)[0])
+	json.Unmarshal(b, &task)
+
+	// Archive the plan: completing its pending tasks must now be rejected.
+	w = do(t, r, "POST", "/api/plans/"+itoa(plan.ID)+"/archive?version=0", "")
+	if w.Code != 200 {
+		t.Fatalf("archive plan: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "POST", "/api/tasks/"+itoa(task.ID)+"/complete",
+		`{"result":"ok","contact_method":"phone","version":`+itoaI(task.Version)+`}`)
+	if w.Code != 409 {
+		t.Fatalf("complete archived-plan task: got %d, want 409: %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1&status=pending", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 0 {
+		t.Fatalf("archived-plan pending tasks still queryable: total=%d", pg.Total)
+	}
+
+	// Create a second patient+plan, archive the patient: the plan should be
+	// cascaded to archived and its task also uncompletable.
+	pid2 := createPatient(t, r)
+	body2 := `{"patient_id":` + itoa(pid2) + `,"name":"Weekly2","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr2","tags":["x"]}`
+	w = do(t, r, "POST", "/api/plans", body2)
+	if w.Code != 201 {
+		t.Fatalf("create plan2: %d %s", w.Code, w.Body.String())
+	}
+	var plan2 domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan2)
+	// Fetch the plan's version after creation for the archive call.
+	w = do(t, r, "GET", "/api/plans/"+itoa(plan2.ID), "")
+	json.Unmarshal(w.Body.Bytes(), &plan2)
+
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	b, _ = json.Marshal(pg.Data.([]any)[0])
+	json.Unmarshal(b, &task)
+
+	w = do(t, r, "POST", "/api/patients/"+itoa(pid2)+"/archive?version=0", "")
+	if w.Code != 200 {
+		t.Fatalf("archive patient: %d %s", w.Code, w.Body.String())
+	}
+	// The patient's plan must now be archived (cascaded).
+	w = do(t, r, "GET", "/api/plans/"+itoa(plan2.ID), "")
+	json.Unmarshal(w.Body.Bytes(), &plan2)
+	if plan2.Status != domain.StatusArchived {
+		t.Fatalf("cascaded plan status=%s want archived", plan2.Status)
+	}
+	w = do(t, r, "POST", "/api/tasks/"+itoa(task.ID)+"/complete",
+		`{"result":"ok","contact_method":"phone","version":`+itoaI(task.Version)+`}`)
+	if w.Code != 409 {
+		t.Fatalf("complete archived-patient task: got %d, want 409: %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2&status=pending", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 0 {
+		t.Fatalf("archived-patient pending tasks still queryable: total=%d", pg.Total)
+	}
+}
+
+// Issue: after modifying a plan's owner/tags (no schedule change), existing
+// pending tasks must adopt the new owner and tags; the response must carry the
+// correct status, patient_id and audit fields.
+func TestPlanUpdatePropagatesOwnerAndTags(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"Weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+
+	// PATCH changes owner and tags, omits patient_id, keeps the schedule.
+	patch := `{"name":"Weekly","interval_days":7,"start_date":"2026-06-16","end_date":"2026-07-07",` +
+		`"owner_id":"dr2","tags":["bp"],"version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), patch)
+	if w.Code != 200 {
+		t.Fatalf("update plan: %d %s", w.Code, w.Body.String())
+	}
+	var upd domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &upd)
+	// Response correctness: status, patient_id and created info must be present.
+	if upd.Status != domain.StatusActive {
+		t.Errorf("status=%s want active", upd.Status)
+	}
+	if upd.PatientID != pid {
+		t.Errorf("patient_id=%d want %d (should be preserved)", upd.PatientID, pid)
+	}
+	if upd.CreatedBy != "tester" {
+		t.Errorf("created_by=%q want tester", upd.CreatedBy)
+	}
+	if upd.CreatedAt.IsZero() {
+		t.Errorf("created_at is zero (should be preserved)")
+	}
+
+	// Pending tasks now carry the new owner and tag; old owner matches none.
+	var pg domain.Page
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2&tags=bp", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 4 {
+		t.Errorf("expected 4 tasks with dr2+bp, got %d", pg.Total)
+	}
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 0 {
+		t.Errorf("expected 0 tasks still owned by dr1, got %d", pg.Total)
+	}
+}
+
+// Issue: a schedule change (interval/dates) must regenerate pending tasks with
+// the new planned dates.
+func TestPlanUpdateRegeneratesSchedule(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"Weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+
+	// Tighten the schedule: 3-day interval over 2026-06-16..2026-06-22 => 3 tasks.
+	patch := `{"name":"Weekly","interval_days":3,"start_date":"2026-06-16","end_date":"2026-06-22",` +
+		`"owner_id":"dr1","tags":["cardio"],"version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), patch)
+	if w.Code != 200 {
+		t.Fatalf("update plan: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 3 {
+		t.Fatalf("expected 3 regenerated tasks, got %d", pg.Total)
+	}
+	want := map[string]bool{"2026-06-16": true, "2026-06-19": true, "2026-06-22": true}
+	for _, raw := range pg.Data.([]any) {
+		b, _ := json.Marshal(raw)
+		var tk domain.Task
+		json.Unmarshal(b, &tk)
+		d := tk.PlannedDate.Format("2006-01-02")
+		if !want[d] {
+			t.Errorf("unexpected planned date %s", d)
+		}
+		delete(want, d)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing planned dates: %v", want)
+	}
+}
+
+// Issue: the alerts list `to=YYYY-MM-DD` filter missed alerts created after
+// midnight on the end date; it must now span through the end of that day.
+func TestAlertListToInclusiveOfDay(t *testing.T) {
+	h, _, pid, _ := setupAlertScenario(t)
+	r := h.Router()
+	today := time.Now().Format("2006-01-02")
+	w := do(t, r, "GET", "/api/alerts?patient_id="+itoa(pid)+"&to="+today, "")
+	if w.Code != 200 {
+		t.Fatalf("list alerts: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 1 {
+		t.Fatalf("expected 1 alert created within to=%s, got %d (end-date boundary bug)", today, pg.Total)
+	}
+}
+
+// Issue: task tag filtering is a combined (AND) filter, not "match any".
+func TestTaskMultiTagFilterRequiresAll(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	// Three single-task plans with distinct tag sets.
+	for _, c := range []struct {
+		start string
+		tags  string
+	}{
+		{"2026-06-16", `"tags":["a"]`},
+		{"2026-06-17", `"tags":["a","b"]`},
+		{"2026-06-18", `"tags":["b"]`},
+	} {
+		body := `{"patient_id":` + itoa(pid) + `,"name":"p","interval_days":1,` +
+			`"start_date":"` + c.start + `","end_date":"` + c.start + `","owner_id":"dr1",` + c.tags + `}`
+		w := do(t, r, "POST", "/api/plans", body)
+		if w.Code != 201 {
+			t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+		}
+	}
+	// tags=a,b must match only the task carrying both.
+	w := do(t, r, "GET", "/api/tasks?owner_id=dr1&tags=a,b", "")
+	if w.Code != 200 {
+		t.Fatalf("list tasks: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 1 {
+		t.Fatalf("expected 1 task matching both tags (AND), got %d", pg.Total)
+	}
+	// tags=a alone matches the two tasks carrying "a".
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr1&tags=a", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 2 {
+		t.Fatalf("expected 2 tasks matching tag a, got %d", pg.Total)
+	}
+}
+
+// Issue: the patient list and plan list must include tag data (verified against
+// the in-memory store; the PostgreSQL variant is covered by integration tests).
+func TestListReturnsTags(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r) // created with tags=["diabetes"]
+	w := do(t, r, "GET", "/api/patients", "")
+	if w.Code != 200 {
+		t.Fatalf("list patients: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 1 {
+		t.Fatalf("expected 1 patient, got %d", pg.Total)
+	}
+	b, _ := json.Marshal(pg.Data.([]any)[0])
+	var p domain.Patient
+	json.Unmarshal(b, &p)
+	if len(p.Tags) != 1 || p.Tags[0] != "diabetes" {
+		t.Errorf("patient list tags=%v want [diabetes]", p.Tags)
+	}
+
+	// Plan list similarly carries tags derived from its tasks.
+	body := `{"patient_id":` + itoa(pid) + `,"name":"p","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr1","tags":["cardio"]}`
+	w = do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/plans", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 1 {
+		t.Fatalf("expected 1 plan, got %d", pg.Total)
+	}
+	b, _ = json.Marshal(pg.Data.([]any)[0])
+	var pl domain.Plan
+	json.Unmarshal(b, &pl)
+	if len(pl.Tags) != 1 || pl.Tags[0] != "cardio" {
+		t.Errorf("plan list tags=%v want [cardio]", pl.Tags)
+	}
+}
+
+// Issue: a plan PATCH omitting start_date/end_date must keep the current
+// schedule (no garbage regeneration), and updating an archived plan is rejected.
+func TestPlanUpdateEdgeCases(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"Weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+
+	// PATCH that omits start_date/end_date but changes owner: dates must be
+	// preserved and tasks regenerated with the existing schedule + new owner.
+	patch := `{"name":"Weekly","interval_days":7,"owner_id":"dr2","tags":["cardio"],` +
+		`"version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), patch)
+	if w.Code != 200 {
+		t.Fatalf("update plan (omitted dates): %d %s", w.Code, w.Body.String())
+	}
+	var upd domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &upd)
+	if upd.StartDate.Format("2006-01-02") != "2026-06-16" || upd.EndDate.Format("2006-01-02") != "2026-07-07" {
+		t.Errorf("dates changed: start=%s end=%s", upd.StartDate.Format("2006-01-02"), upd.EndDate.Format("2006-01-02"))
+	}
+	var pg domain.Page
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2", "")
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 4 {
+		t.Errorf("expected 4 tasks regenerated with new owner, got %d", pg.Total)
+	}
+
+	// Updating an archived plan must be rejected.
+	w = do(t, r, "GET", "/api/plans/"+itoa(plan.ID), "")
+	json.Unmarshal(w.Body.Bytes(), &plan)
+	w = do(t, r, "POST", "/api/plans/"+itoa(plan.ID)+"/archive?version="+itoaI(plan.Version), "")
+	if w.Code != 200 {
+		t.Fatalf("archive plan: %d %s", w.Code, w.Body.String())
+	}
+	json.Unmarshal(w.Body.Bytes(), &plan) // still old version; fetch fresh
+	w = do(t, r, "GET", "/api/plans/"+itoa(plan.ID), "")
+	json.Unmarshal(w.Body.Bytes(), &plan)
+	patch = `{"name":"Weekly","interval_days":7,"start_date":"2026-06-16","end_date":"2026-07-07",` +
+		`"owner_id":"dr2","tags":["cardio"],"version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), patch)
+	if w.Code != 409 {
+		t.Fatalf("update archived plan: got %d, want 409: %s", w.Code, w.Body.String())
+	}
+}

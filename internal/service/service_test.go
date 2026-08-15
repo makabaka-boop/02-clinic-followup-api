@@ -456,8 +456,16 @@ func TestAlertStateMachine(t *testing.T) {
 	if ackLog.ToLevel != domain.AlertHigh {
 		t.Errorf("ack log to_level=%s want high", ackLog.ToLevel)
 	}
+	if ackLog.FromLevel != domain.AlertHigh {
+		t.Errorf("ack log from_level=%s want high (level is immutable across transitions)", ackLog.FromLevel)
+	}
 	if ackLog.Operator != "nurse1" {
 		t.Errorf("ack log operator=%s want nurse1", ackLog.Operator)
+	}
+	// Resolve log: from_level and to_level both reflect the alert's level.
+	resLog := logs[2]
+	if resLog.FromLevel != domain.AlertHigh || resLog.ToLevel != domain.AlertHigh {
+		t.Errorf("resolve log levels: from=%s to=%s want high/high", resLog.FromLevel, resLog.ToLevel)
 	}
 }
 
@@ -530,5 +538,44 @@ func TestRiskStatsAndSummary(t *testing.T) {
 	}
 	if len(stats.ByLevel) != 2 {
 		t.Fatalf("by_level: %+v", stats.ByLevel)
+	}
+}
+
+// TestRiskStatsUnprocessedExcludesResolved verifies the "unprocessed" tally
+// counts only pending + acknowledged alerts and never resolved ones, so it no
+// longer equals the total when alerts have been resolved.
+func TestRiskStatsUnprocessedExcludesResolved(t *testing.T) {
+	svc, st := newSvc(t)
+	p := &domain.Patient{Name: "RS2", Phone: "13800138000"}
+	st.CreatePatient(context.Background(), p)
+	svc.CreateMetricRule(context.Background(), &domain.MetricRule{
+		Metric: "sbp", Name: "BP", HighThreshold: ptrFloat(180), Enabled: true,
+	})
+	plan := &domain.Plan{PatientID: p.ID, Name: "P", IntervalDays: 7, StartDate: future(t), EndDate: future(t).AddDate(0, 0, 21), OwnerID: "n1"}
+	svc.CreatePlan(context.Background(), plan)
+	tasks, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{OwnerID: "n1"})
+	// Three alerts, all high.
+	for _, tk := range tasks[:3] {
+		svc.CompleteTask(context.Background(), tk.ID, tk.Version, &domain.Record{Result: "ok", ContactMethod: "phone"}, []domain.MetricValue{{Metric: "sbp", Value: 190}})
+	}
+	alerts, _, _ := st.ListAlerts(context.Background(), domain.AlertFilter{PatientID: p.ID})
+	// Resolve all three.
+	for _, a := range alerts {
+		svc.AcknowledgeAlert(context.Background(), a.ID, a.Version, "n1", "")
+		acked, _ := st.GetAlert(context.Background(), a.ID)
+		svc.ResolveAlert(context.Background(), acked.ID, acked.Version, "d1", "")
+	}
+	stats, err := svc.RiskStats(context.Background(), domain.RiskStatsFilter{PatientID: p.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Total != 3 || stats.Resolved != 3 {
+		t.Fatalf("risk stats: %+v", stats)
+	}
+	if stats.Unprocessed != 0 {
+		t.Fatalf("unprocessed=%d want 0 (resolved alerts must not count as unprocessed)", stats.Unprocessed)
+	}
+	if stats.Unprocessed == stats.Total {
+		t.Fatalf("unprocessed equals total; resolved alerts were folded in")
 	}
 }
