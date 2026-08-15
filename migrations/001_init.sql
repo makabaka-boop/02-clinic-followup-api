@@ -61,10 +61,24 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_task_id BIGINT REFERENCES tasks(id) ON DELETE RESTRICT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_sequence INT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS followup_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL;
+
 CREATE TABLE IF NOT EXISTS task_tags (
     task_id  BIGINT  NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     tag_id   BIGINT  NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,
     PRIMARY KEY (task_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_transfers (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    from_owner_id TEXT NOT NULL,
+    to_owner_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS records (
@@ -87,3 +101,5 @@ CREATE INDEX IF NOT EXISTS idx_tasks_planned_date     ON tasks(planned_date);
 CREATE INDEX IF NOT EXISTS idx_tasks_status           ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_plan             ON tasks(plan_id);
 CREATE INDEX IF NOT EXISTS idx_records_task           ON records(task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_source           ON tasks(source_task_id);
+CREATE INDEX IF NOT EXISTS idx_transfers_task         ON task_transfers(task_id, id DESC);

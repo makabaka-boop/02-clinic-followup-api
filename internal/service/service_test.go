@@ -242,6 +242,51 @@ func TestArchivePatientKeepsHistory(t *testing.T) {
 	}
 }
 
+func TestNoAnswerCreatesRetryAndChain(t *testing.T) {
+	svc, st := newSvc(t)
+	p := &domain.Patient{Name: "Retry", Phone: "13800138000"}
+	if err := st.CreatePatient(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	plan := &domain.Plan{PatientID: p.ID, Name: "retry", IntervalDays: 1, StartDate: future(t), EndDate: future(t), OwnerID: "nurse"}
+	if err := svc.CreatePlan(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	items, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{OwnerID: "nurse"})
+	if len(items) != 1 {
+		t.Fatal("missing task")
+	}
+	d := fixedNow().AddDate(0, 0, 3)
+	if err := svc.CompleteTaskWithOutcome(context.Background(), items[0].ID, items[0].Version, &domain.Record{Result: domain.ResultNoAnswer, ContactMethod: "phone"}, &d); err != nil {
+		t.Fatal(err)
+	}
+	chain, err := st.ListRetryChain(context.Background(), items[0].ID)
+	if err != nil || len(chain) != 2 {
+		t.Fatalf("chain=%+v err=%v", chain, err)
+	}
+	if chain[1].RetrySequence != 1 || chain[1].SourceTaskID != items[0].ID {
+		t.Fatalf("retry metadata=%+v", chain[1])
+	}
+}
+
+func TestReassignOnlyOpenTask(t *testing.T) {
+	svc, st := newSvc(t)
+	p := &domain.Patient{Name: "Transfer", Phone: "13800138000"}
+	st.CreatePatient(context.Background(), p)
+	plan := &domain.Plan{PatientID: p.ID, Name: "p", IntervalDays: 1, StartDate: future(t), EndDate: future(t), OwnerID: "old"}
+	if err := svc.CreatePlan(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	items, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{OwnerID: "old"})
+	log, err := svc.ReassignTask(context.Background(), items[0].ID, items[0].Version, "new", "coverage", "op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log.ToOwnerID != "new" {
+		t.Fatal(log)
+	}
+}
+
 func future(t *testing.T) time.Time {
 	t.Helper()
 	return fixedNow().AddDate(0, 0, 1)

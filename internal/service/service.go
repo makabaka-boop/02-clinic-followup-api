@@ -141,7 +141,16 @@ func GenerateTasks(plan *domain.Plan) []domain.Task {
 }
 
 func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+	return s.completeTask(ctx, taskID, version, rec, nil)
+}
+
+func (s *Service) CompleteTaskWithOutcome(ctx context.Context, taskID int64, version int, rec *domain.Record, retryDate *time.Time) error {
+	return s.completeTask(ctx, taskID, version, rec, retryDate)
+}
+
+func (s *Service) completeTask(ctx context.Context, taskID int64, version int, rec *domain.Record, retryDate *time.Time) error {
 	rec.Result = strings.TrimSpace(rec.Result)
+	rec.Result = strings.ToLower(strings.ReplaceAll(rec.Result, "-", "_"))
 	rec.ContactMethod = strings.TrimSpace(rec.ContactMethod)
 	rec.NextSuggestion = strings.TrimSpace(rec.NextSuggestion)
 	if rec.Result == "" {
@@ -153,8 +162,33 @@ func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, r
 	if rec.ContactMethod == "" {
 		return errs.Validation("contact_method is required")
 	}
+	switch rec.Result {
+	case domain.ResultNoAnswer:
+		if retryDate == nil {
+			return errs.Validation("retry_date is required for no_answer result")
+		}
+		if truncateDate(*retryDate).Before(truncateDate(s.now())) {
+			return errs.Validation("retry_date must not be in the past")
+		}
+	case domain.ResultSuccess, domain.ResultRejected, domain.ResultInvalidNumber:
+	default:
+		// Keep accepting legacy free-form result values.
+	}
 	rec.TaskID = taskID
-	return s.store.CompleteTask(ctx, taskID, version, rec)
+	rec.RetryDate = retryDate
+	return s.store.CompleteTaskWithOutcome(ctx, taskID, version, rec, retryDate)
+}
+
+func (s *Service) ReassignTask(ctx context.Context, taskID int64, version int, toOwner, reason, operator string) (*domain.TransferLog, error) {
+	toOwner = strings.TrimSpace(toOwner)
+	reason = strings.TrimSpace(reason)
+	if toOwner == "" {
+		return nil, errs.Validation("to_owner_id is required")
+	}
+	if reason == "" {
+		return nil, errs.Validation("reason is required")
+	}
+	return s.store.ReassignTask(ctx, taskID, version, toOwner, reason, operator)
 }
 
 func (s *Service) BatchMarkOverdue(ctx context.Context) (int, error) {

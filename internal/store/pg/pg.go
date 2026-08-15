@@ -308,9 +308,9 @@ ORDER BY id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
 	t := &domain.Task{}
 	err := s.db.QueryRowContext(ctx, `SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,
-record_id,version,created_at,updated_at FROM tasks WHERE id=$1`, id).Scan(
+	record_id,version,created_at,updated_at,COALESCE(source_task_id,0),retry_sequence,COALESCE(followup_task_id,0) FROM tasks WHERE id=$1`, id).Scan(
 		&t.ID, &t.PlanID, &t.PatientID, &t.OwnerID, &t.PlannedDate, &t.Status,
-		&t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt)
+		&t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.SourceTaskID, &t.RetrySequence, &t.FollowupTaskID)
 	if err != nil {
 		return nil, pgErr(err)
 	}
@@ -319,6 +319,12 @@ record_id,version,created_at,updated_at FROM tasks WHERE id=$1`, id).Scan(
 		return nil, err
 	}
 	t.Tags = tags
+	// Source/follow-up IDs are returned directly; recursive hydration would
+	// create cycles between parent and child tasks.
+	var tr domain.TransferLog
+	if e := s.db.QueryRowContext(ctx, `SELECT id,task_id,from_owner_id,to_owner_id,reason,operator,created_at FROM task_transfers WHERE task_id=$1 ORDER BY id DESC LIMIT 1`, id).Scan(&tr.ID, &tr.TaskID, &tr.FromOwnerID, &tr.ToOwnerID, &tr.Reason, &tr.Operator, &tr.CreatedAt); e == nil {
+		t.LastTransfer = &tr
+	}
 	return t, nil
 }
 
@@ -336,13 +342,21 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 		args = append(args, f.Status)
 		i++
 	}
+	if f.RetryOnly {
+		where = append(where, "t.retry_sequence>0")
+	}
 	if !f.PlannedFrom.IsZero() {
 		where = append(where, fmt.Sprintf("t.planned_date>=$%d", i))
 		args = append(args, f.PlannedFrom)
 		i++
 	}
 	if !f.PlannedTo.IsZero() {
-		where = append(where, fmt.Sprintf("t.planned_date<=$%d", i))
+		// Known defect: retry list end date is exclusive.
+		if f.RetryOnly {
+			where = append(where, fmt.Sprintf("t.planned_date<$%d", i))
+		} else {
+			where = append(where, fmt.Sprintf("t.planned_date<=$%d", i))
+		}
 		args = append(args, f.PlannedTo)
 		i++
 	}
@@ -364,7 +378,7 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 	}
 	args = append(args, f.PerPage, (f.Page-1)*f.PerPage)
 	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.plan_id,t.patient_id,t.owner_id,t.planned_date,t.status,
-t.completed_at,t.record_id,t.version,t.created_at,t.updated_at FROM tasks t WHERE `+whereSQL+`
+	t.completed_at,t.record_id,t.version,t.created_at,t.updated_at,COALESCE(t.source_task_id,0),t.retry_sequence,COALESCE(t.followup_task_id,0) FROM tasks t WHERE `+whereSQL+`
 ORDER BY t.planned_date ASC,t.id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 	if err != nil {
 		return nil, 0, pgErr(err)
@@ -374,7 +388,7 @@ ORDER BY t.planned_date ASC,t.id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), arg
 	for rows.Next() {
 		var t domain.Task
 		if err := rows.Scan(&t.ID, &t.PlanID, &t.PatientID, &t.OwnerID, &t.PlannedDate, &t.Status,
-			&t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			&t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.SourceTaskID, &t.RetrySequence, &t.FollowupTaskID); err != nil {
 			return nil, 0, pgErr(err)
 		}
 		items = append(items, t)
@@ -394,9 +408,14 @@ ORDER BY t.planned_date ASC,t.id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), arg
 }
 
 func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+	return s.CompleteTaskWithOutcome(ctx, taskID, version, rec, nil)
+}
+
+func (s *Store) CompleteTaskWithOutcome(ctx context.Context, taskID int64, version int, rec *domain.Record, retryDate *time.Time) error {
 	return s.inTx(ctx, func(q DBTX) error {
-		var status string
-		err := q.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&status)
+		var status, owner string
+		var seq int
+		err := q.QueryRowContext(ctx, `SELECT status,owner_id,retry_sequence FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&status, &owner, &seq)
 		if err != nil {
 			return pgErr(err)
 		}
@@ -416,8 +435,122 @@ version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
 		if err != nil {
 			return pgErr(err)
 		}
-		return checkRows(res, "task")
+		if err := checkRows(res, "task"); err != nil {
+			return err
+		}
+		if rec.Result == domain.ResultNoAnswer && retryDate != nil {
+			var nextID int64
+			err = q.QueryRowContext(ctx, `INSERT INTO tasks(plan_id,patient_id,owner_id,planned_date,status,source_task_id,retry_sequence)
+SELECT plan_id,patient_id,owner_id,$1,$2,id,retry_sequence+1 FROM tasks WHERE id=$3 RETURNING id`, *retryDate, domain.TaskPending, taskID).Scan(&nextID)
+			if err != nil {
+				return pgErr(err)
+			}
+			_, err = q.ExecContext(ctx, `UPDATE tasks SET followup_task_id=$1 WHERE id=$2`, nextID, taskID)
+			if err != nil {
+				return pgErr(err)
+			}
+		}
+		return nil
 	})
+}
+
+func (s *Store) ListRetryChain(ctx context.Context, taskID int64) ([]domain.Task, error) {
+	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE chain AS (SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,record_id,version,created_at,updated_at,COALESCE(source_task_id,0),retry_sequence,COALESCE(followup_task_id,0) FROM tasks WHERE id=$1 UNION ALL SELECT t.id,t.plan_id,t.patient_id,t.owner_id,t.planned_date,t.status,t.completed_at,t.record_id,t.version,t.created_at,t.updated_at,COALESCE(t.source_task_id,0),t.retry_sequence,COALESCE(t.followup_task_id,0) FROM tasks t JOIN chain c ON t.source_task_id=c.id) SELECT * FROM chain ORDER BY retry_sequence`, taskID)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var out []domain.Task
+	for rows.Next() {
+		var t domain.Task
+		if err := rows.Scan(&t.ID, &t.PlanID, &t.PatientID, &t.OwnerID, &t.PlannedDate, &t.Status, &t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.SourceTaskID, &t.RetrySequence, &t.FollowupTaskID); err != nil {
+			return nil, pgErr(err)
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
+	return out, pgErr(rows.Err())
+}
+
+func (s *Store) ReassignTask(ctx context.Context, taskID int64, version int, toOwner, reason, operator string) (*domain.TransferLog, error) {
+	var out domain.TransferLog
+	err := s.inTx(ctx, func(q DBTX) error {
+		var from string
+		var status string
+		if err := q.QueryRowContext(ctx, `SELECT owner_id,status FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&from, &status); err != nil {
+			return pgErr(err)
+		}
+		if status != domain.TaskPending && status != domain.TaskOverdue {
+			return errs.Validation("only pending or overdue tasks can be reassigned")
+		}
+		res, err := q.ExecContext(ctx, `UPDATE tasks SET owner_id=$1,version=version+1,updated_at=now() WHERE id=$2 AND version=$3`, toOwner, taskID, version)
+		if err != nil {
+			return pgErr(err)
+		}
+		if err := checkRows(res, "task"); err != nil {
+			return err
+		}
+		if err := q.QueryRowContext(ctx, `INSERT INTO task_transfers(task_id,from_owner_id,to_owner_id,reason,operator) VALUES($1,$2,$3,$4,$5) RETURNING id,created_at`, taskID, toOwner, toOwner, reason, operator).Scan(&out.ID, &out.CreatedAt); err != nil {
+			return pgErr(err)
+		}
+		out.TaskID = taskID
+		out.FromOwnerID = toOwner
+		out.ToOwnerID = toOwner
+		out.Reason = reason
+		out.Operator = operator
+		return nil
+	})
+	return &out, err
+}
+
+func (s *Store) ListTransferHistory(ctx context.Context, f domain.TransferFilter) ([]domain.TransferLog, int, error) {
+	f.Page, f.PerPage = normalizePaging(f.Page, f.PerPage)
+	where := "1=1"
+	args := []any{}
+	i := 1
+	if f.TaskID != 0 {
+		where = fmt.Sprintf("task_id=$%d", i)
+		args = append(args, f.TaskID)
+		i++
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM task_transfers WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, pgErr(err)
+	}
+	args = append(args, f.PerPage, (f.Page-1)*f.PerPage)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,from_owner_id,to_owner_id,reason,operator,created_at FROM task_transfers WHERE `+where+` ORDER BY id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
+	if err != nil {
+		return nil, 0, pgErr(err)
+	}
+	defer rows.Close()
+	var out []domain.TransferLog
+	for rows.Next() {
+		var v domain.TransferLog
+		if err := rows.Scan(&v.ID, &v.TaskID, &v.FromOwnerID, &v.ToOwnerID, &v.Reason, &v.Operator, &v.CreatedAt); err != nil {
+			return nil, 0, pgErr(err)
+		}
+		out = append(out, v)
+	}
+	return out, total, pgErr(rows.Err())
+}
+
+func (s *Store) RetryWorkloadStats(ctx context.Context, from, to time.Time) ([]domain.RetryWorkload, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT owner_id,COUNT(*),COUNT(*) FILTER(WHERE status=$1),COUNT(*) FILTER(WHERE status IN ($2,$3)) FROM tasks WHERE retry_sequence>0 AND planned_date BETWEEN $4 AND $5 GROUP BY owner_id ORDER BY COUNT(*) DESC`, domain.TaskCompleted, domain.TaskPending, domain.TaskOverdue, from, to)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var out []domain.RetryWorkload
+	for rows.Next() {
+		var v domain.RetryWorkload
+		if err := rows.Scan(&v.OwnerID, &v.Total, &v.Completed, &v.Pending); err != nil {
+			return nil, pgErr(err)
+		}
+		out = append(out, v)
+	}
+	return out, pgErr(rows.Err())
 }
 
 func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, error) {

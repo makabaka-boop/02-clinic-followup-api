@@ -39,6 +39,14 @@ func (h *Handler) Router() http.Handler {
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", h.getTask)
 	mux.HandleFunc("POST /api/tasks/{id}/complete", h.completeTask)
+	mux.HandleFunc("POST /api/tasks/{id}/reassign", h.reassignTask)
+	mux.HandleFunc("POST /api/tasks/{id}/transfer", h.reassignTask)
+	mux.HandleFunc("GET /api/tasks/{id}/retry-chain", h.retryChain)
+	mux.HandleFunc("GET /api/tasks/{id}/retries", h.retryChain)
+	mux.HandleFunc("GET /api/task-transfers", h.transferHistory)
+	mux.HandleFunc("GET /api/task-transfer-history", h.transferHistory)
+	mux.HandleFunc("GET /api/stats/retries", h.retryStats)
+	mux.HandleFunc("GET /api/retry-stats", h.retryStats)
 	mux.HandleFunc("GET /api/tasks/{id}/records", h.listRecords)
 	mux.HandleFunc("POST /api/tasks/batch-overdue", h.batchOverdue)
 	mux.HandleFunc("GET /api/tags", h.listTags)
@@ -308,7 +316,7 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	f := domain.TaskFilter{
 		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
-		Tags: parseTags(q.Get("tags")), Page: page, PerPage: perPage,
+		Tags: parseTags(q.Get("tags")), RetryOnly: q.Get("retry_only") == "true" || q.Get("retry") == "true", Page: page, PerPage: perPage,
 	}
 	items, total, err := h.svc.Store().ListTasks(r.Context(), f)
 	if err != nil {
@@ -320,9 +328,13 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 
 type completeReq struct {
 	Result         string `json:"result"`
+	Outcome        string `json:"outcome"`
 	ContactMethod  string `json:"contact_method"`
+	ContactType    string `json:"contact_type"`
 	NextSuggestion string `json:"next_suggestion"`
 	Version        int    `json:"version"`
+	RetryDate      string `json:"retry_date"`
+	NextRetryDate  string `json:"next_retry_date"`
 }
 
 func (h *Handler) completeTask(w http.ResponseWriter, r *http.Request) {
@@ -336,15 +348,108 @@ func (h *Handler) completeTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	if req.Result == "" {
+		req.Result = req.Outcome
+	}
+	if req.ContactMethod == "" {
+		req.ContactMethod = req.ContactType
+	}
+	if req.RetryDate == "" {
+		req.RetryDate = req.NextRetryDate
+	}
 	rec := &domain.Record{
 		Result: req.Result, ContactMethod: req.ContactMethod,
 		NextSuggestion: req.NextSuggestion, CreatedBy: operator(r),
 	}
-	if err := h.svc.CompleteTask(r.Context(), id, req.Version, rec); err != nil {
+	var retryDate *time.Time
+	if req.RetryDate != "" {
+		d, e := parseDate(req.RetryDate)
+		if e != nil {
+			writeErr(w, e)
+			return
+		}
+		retryDate = &d
+	}
+	if err := h.svc.CompleteTaskWithOutcome(r.Context(), id, req.Version, rec, retryDate); err != nil {
 		writeErr(w, err)
 		return
 	}
 	writeJSON(w, 201, rec)
+}
+
+type reassignReq struct {
+	ToOwnerID  string `json:"to_owner_id"`
+	NewOwnerID string `json:"new_owner_id"`
+	Reason     string `json:"reason"`
+	Version    int    `json:"version"`
+}
+
+func (h *Handler) reassignTask(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req reassignReq
+	if err = decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if req.ToOwnerID == "" {
+		req.ToOwnerID = req.NewOwnerID
+	}
+	v, err := h.svc.ReassignTask(r.Context(), id, req.Version, req.ToOwnerID, req.Reason, operator(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
+}
+func (h *Handler) retryChain(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	v, err := h.svc.Store().ListRetryChain(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
+}
+func (h *Handler) transferHistory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	p, pp := pagination(r)
+	v, n, err := h.svc.Store().ListTransferHistory(r.Context(), domain.TransferFilter{TaskID: int64(atoiDefault(q.Get("task_id"), 0)), Page: p, PerPage: pp})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, domain.Page{Data: v, Total: n, Page: p, PerPage: pp})
+}
+func (h *Handler) retryStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err := parseDate(q.Get("from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if from.IsZero() || to.IsZero() {
+		writeErr(w, errs.Invalid("from and to query parameters are required (YYYY-MM-DD)"))
+		return
+	}
+	v, err := h.svc.Store().RetryWorkloadStats(r.Context(), from, to)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
 }
 
 func (h *Handler) listRecords(w http.ResponseWriter, r *http.Request) {

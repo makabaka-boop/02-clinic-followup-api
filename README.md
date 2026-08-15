@@ -12,6 +12,8 @@
   不早于开始日期；手机号格式校验、备注限长（500 字符）；按频次在事务内生成待办任务。
 - **随访任务**：列表按负责人 / 计划日期范围 / 状态 / 标签组合筛选并分页；完成任务时记录
   结果、联系方式、下一步建议，**已完成任务禁止重复提交**；提供批量标记逾期接口。
+- **失联重试**：完成结果支持 `success`、`no_answer`、`rejected`、`invalid_number`；`no_answer` 配合 `retry_date` 创建关联重试任务并维护重试序号。
+- **任务转派**：`POST /api/tasks/{id}/reassign` 支持待办/逾期任务转派，`GET /api/task-transfers` 分页查询历史，`GET /api/tasks/{id}/retry-chain` 查询重试链路，`GET /api/stats/retries` 查询负责人重试工作量。
 - **执行记录**：每次完成任务即生成一条记录（结果、联系方式、下一步建议、操作者、时间）。
 - **标签**：患者与任务均可打标签，任务列表可按标签组合筛选。
 - **统计**：返回日期范围内完成率、逾期数、各负责人工作量（总数 / 完成 / 逾期 / 完成率）。
@@ -203,6 +205,17 @@ curl -s -X POST localhost:8102/api/tasks/2/complete \
 curl -s -X POST localhost:8102/api/tasks/2/complete \
   -H 'Content-Type: application/json' -d '{"result":"再测","contact_method":"phone","version":0}'
 # -> 409 {"error":{"code":"conflict","message":"task already completed; duplicate submission rejected"}}
+
+# 无人接听：在指定日期创建重试任务
+curl -s -X POST localhost:8102/api/tasks/2/complete \
+  -H 'Content-Type: application/json' \
+  -d '{"result":"no_answer","contact_method":"phone","retry_date":"2026-07-01","version":0}'
+
+# 转派及审计查询
+curl -s -X POST localhost:8102/api/tasks/2/reassign -H 'Content-Type: application/json' \
+  -d '{"to_owner_id":"nurse02","reason":"轮班","version":1}'
+curl -s 'localhost:8102/api/tasks/2/retry-chain'
+curl -s 'localhost:8102/api/task-transfers?page=1&per_page=20'
 
 # 查看任务执行记录
 curl -s localhost:8102/api/tasks/2/records

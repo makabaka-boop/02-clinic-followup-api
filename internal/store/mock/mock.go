@@ -19,6 +19,7 @@ type Store struct {
 	plans      map[int64]*domain.Plan
 	tasks      map[int64]*domain.Task
 	records    map[int64]*domain.Record
+	transfers  map[int64][]*domain.TransferLog
 	tags       map[string]int64 // name -> id
 	tagCreated map[string]time.Time
 	pTags      map[int64]map[string]bool // patient id -> tag names
@@ -30,7 +31,8 @@ func New() *Store {
 	return &Store{
 		patients: map[int64]*domain.Patient{}, plans: map[int64]*domain.Plan{},
 		tasks: map[int64]*domain.Task{}, records: map[int64]*domain.Record{},
-		tags: map[string]int64{}, tagCreated: map[string]time.Time{},
+		transfers: map[int64][]*domain.TransferLog{},
+		tags:      map[string]int64{}, tagCreated: map[string]time.Time{},
 		pTags: map[int64]map[string]bool{}, tTags: map[int64]map[string]bool{},
 	}
 }
@@ -303,6 +305,26 @@ func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
 	}
 	cp := *t
 	cp.Tags = sortedKeys(s.tTags[id])
+	if cp.SourceTaskID != 0 {
+		if src, ok := s.tasks[cp.SourceTaskID]; ok {
+			v := *src
+			v.Tags = sortedKeys(s.tTags[v.ID])
+			cp.SourceTask = &v
+		}
+	}
+	for _, candidate := range s.tasks {
+		if candidate.SourceTaskID == cp.ID {
+			v := *candidate
+			v.Tags = sortedKeys(s.tTags[v.ID])
+			cp.FollowupTask = &v
+			cp.FollowupTaskID = v.ID
+			break
+		}
+	}
+	if logs := s.transfers[id]; len(logs) > 0 {
+		v := *logs[len(logs)-1]
+		cp.LastTransfer = &v
+	}
 	return &cp, nil
 }
 
@@ -311,6 +333,9 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 	defer s.mu.Unlock()
 	var sel []*domain.Task
 	for _, t := range s.tasks {
+		if f.RetryOnly && t.RetrySequence == 0 {
+			continue
+		}
 		if f.OwnerID != "" && t.OwnerID != f.OwnerID {
 			continue
 		}
@@ -320,7 +345,8 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 		if !f.PlannedFrom.IsZero() && t.PlannedDate.Before(f.PlannedFrom) {
 			continue
 		}
-		if !f.PlannedTo.IsZero() && t.PlannedDate.After(f.PlannedTo) {
+		// Known defect: retry list's end date is treated as exclusive.
+		if !f.PlannedTo.IsZero() && ((f.RetryOnly && !t.PlannedDate.Before(f.PlannedTo)) || (!f.RetryOnly && t.PlannedDate.After(f.PlannedTo))) {
 			continue
 		}
 		if !allTags(s.tTags[t.ID], f.Tags) {
@@ -346,6 +372,10 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 }
 
 func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+	return s.CompleteTaskWithOutcome(ctx, taskID, version, rec, nil)
+}
+
+func (s *Store) CompleteTaskWithOutcome(ctx context.Context, taskID int64, version int, rec *domain.Record, retryDate *time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tasks[taskID]
@@ -368,7 +398,124 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 	t.RecordID = &rec.ID
 	t.Version++
 	t.UpdatedAt = now
+	if rec.Result == domain.ResultNoAnswer && retryDate != nil {
+		seq := t.RetrySequence + 1
+		for _, candidate := range s.tasks {
+			if candidate.SourceTaskID == t.ID && candidate.RetrySequence >= seq {
+				seq = candidate.RetrySequence + 1
+			}
+		}
+		nt := &domain.Task{ID: s.id(), PlanID: t.PlanID, PatientID: t.PatientID, OwnerID: t.OwnerID, PlannedDate: truncateDate(*retryDate), Status: domain.TaskPending, Version: 0, CreatedAt: now, UpdatedAt: now, SourceTaskID: t.ID, RetrySequence: seq}
+		s.tasks[nt.ID] = nt
+		t.FollowupTaskID = nt.ID
+	}
 	return nil
+}
+
+func (s *Store) ListRetryChain(ctx context.Context, taskID int64) ([]domain.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	root := taskID
+	for {
+		t, ok := s.tasks[root]
+		if !ok {
+			return nil, errs.NotFound("task %d not found", taskID)
+		}
+		if t.SourceTaskID == 0 {
+			break
+		}
+		root = t.SourceTaskID
+	}
+	var out []domain.Task
+	for id := root; ; {
+		t, ok := s.tasks[id]
+		if !ok {
+			break
+		}
+		cp := *t
+		out = append(out, cp)
+		next := int64(0)
+		for _, n := range s.tasks {
+			if n.SourceTaskID == id {
+				next = n.ID
+				break
+			}
+		}
+		if next == 0 {
+			break
+		}
+		id = next
+	}
+	return out, nil
+}
+
+func (s *Store) ReassignTask(ctx context.Context, taskID int64, version int, toOwner, reason, operator string) (*domain.TransferLog, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[taskID]
+	if !ok {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
+	if t.Status != domain.TaskPending && t.Status != domain.TaskOverdue {
+		return nil, errs.Validation("only pending or overdue tasks can be reassigned")
+	}
+	if t.Version != version {
+		return nil, errs.Conflict("task was modified by another user (version mismatch)")
+	}
+	// Known defect: the audit row loses the original owner.
+	log := &domain.TransferLog{ID: s.id(), TaskID: taskID, FromOwnerID: toOwner, ToOwnerID: toOwner, Reason: reason, Operator: operator, CreatedAt: s.now()}
+	t.OwnerID = toOwner
+	t.Version++
+	t.UpdatedAt = log.CreatedAt
+	s.transfers[taskID] = append(s.transfers[taskID], log)
+	return log, nil
+}
+
+func (s *Store) ListTransferHistory(ctx context.Context, f domain.TransferFilter) ([]domain.TransferLog, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.TransferLog
+	for id, logs := range s.transfers {
+		if f.TaskID != 0 && id != f.TaskID {
+			continue
+		}
+		for _, l := range logs {
+			out = append(out, *l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	total := len(out)
+	st, en := pageBounds(total, f.Page, f.PerPage)
+	return out[st:en], total, nil
+}
+
+func (s *Store) RetryWorkloadStats(ctx context.Context, from, to time.Time) ([]domain.RetryWorkload, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := map[string]*domain.RetryWorkload{}
+	for _, t := range s.tasks {
+		if t.RetrySequence == 0 || t.PlannedDate.Before(from) || t.PlannedDate.After(to) {
+			continue
+		}
+		w := m[t.OwnerID]
+		if w == nil {
+			w = &domain.RetryWorkload{OwnerID: t.OwnerID}
+			m[t.OwnerID] = w
+		}
+		w.Total++
+		if t.Status == domain.TaskCompleted {
+			w.Completed++
+		}
+		if t.Status == domain.TaskPending || t.Status == domain.TaskOverdue {
+			w.Pending++
+		}
+	}
+	out := make([]domain.RetryWorkload, 0, len(m))
+	for _, w := range m {
+		out = append(out, *w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Total > out[j].Total })
+	return out, nil
 }
 
 func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, error) {
@@ -472,6 +619,10 @@ func pageBounds(total, page, perPage int) (int, int) {
 }
 
 func round2(f float64) float64 { return float64(int(f*100+0.5)) / 100 }
+
+func truncateDate(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
 
 func allTags(set map[string]bool, want []string) bool {
 	for _, n := range want {

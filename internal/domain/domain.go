@@ -20,6 +20,13 @@ const (
 	TaskOverdue   = "overdue"
 )
 
+const (
+	ResultSuccess       = "success"
+	ResultNoAnswer      = "no_answer"
+	ResultRejected      = "rejected"
+	ResultInvalidNumber = "invalid_number"
+)
+
 // Business rule bounds.
 const (
 	MaxNotesLength    = 500
@@ -66,28 +73,56 @@ type Plan struct {
 }
 
 type Task struct {
-	ID          int64      `json:"id"`
-	PlanID      int64      `json:"plan_id"`
-	PatientID   int64      `json:"patient_id"`
-	OwnerID     string     `json:"owner_id"`
-	PlannedDate time.Time  `json:"planned_date"`
-	Status      string     `json:"status"`
-	CompletedAt *time.Time `json:"completed_at,omitempty"`
-	RecordID    *int64     `json:"record_id,omitempty"`
-	Tags        []string   `json:"tags,omitempty"`
-	Version     int        `json:"version"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID             int64        `json:"id"`
+	PlanID         int64        `json:"plan_id"`
+	PatientID      int64        `json:"patient_id"`
+	OwnerID        string       `json:"owner_id"`
+	PlannedDate    time.Time    `json:"planned_date"`
+	Status         string       `json:"status"`
+	CompletedAt    *time.Time   `json:"completed_at,omitempty"`
+	RecordID       *int64       `json:"record_id,omitempty"`
+	Tags           []string     `json:"tags,omitempty"`
+	Version        int          `json:"version"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
+	SourceTaskID   int64        `json:"source_task_id,omitempty"`
+	RetrySequence  int          `json:"retry_sequence"`
+	FollowupTaskID int64        `json:"followup_task_id,omitempty"`
+	SourceTask     *Task        `json:"source_task,omitempty"`
+	FollowupTask   *Task        `json:"followup_task,omitempty"`
+	LastTransfer   *TransferLog `json:"last_transfer,omitempty"`
 }
 
 type Record struct {
-	ID             int64     `json:"id"`
-	TaskID         int64     `json:"task_id"`
-	Result         string    `json:"result"`
-	ContactMethod  string    `json:"contact_method"`
-	NextSuggestion string    `json:"next_suggestion,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	CreatedBy      string    `json:"created_by"`
+	ID             int64      `json:"id"`
+	TaskID         int64      `json:"task_id"`
+	Result         string     `json:"result"`
+	ContactMethod  string     `json:"contact_method"`
+	NextSuggestion string     `json:"next_suggestion,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	CreatedBy      string     `json:"created_by"`
+	RetryDate      *time.Time `json:"retry_date,omitempty"`
+}
+
+type TransferLog struct {
+	ID          int64     `json:"id"`
+	TaskID      int64     `json:"task_id"`
+	FromOwnerID string    `json:"from_owner_id"`
+	ToOwnerID   string    `json:"to_owner_id"`
+	Reason      string    `json:"reason"`
+	Operator    string    `json:"operator"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type TransferFilter struct {
+	TaskID        int64
+	Page, PerPage int
+}
+type RetryWorkload struct {
+	OwnerID   string `json:"owner_id"`
+	Total     int    `json:"total"`
+	Completed int    `json:"completed"`
+	Pending   int    `json:"pending"`
 }
 
 type Tag struct {
@@ -119,6 +154,7 @@ type TaskFilter struct {
 	PlannedFrom time.Time
 	PlannedTo   time.Time
 	Tags        []string
+	RetryOnly   bool
 	Page        int
 	PerPage     int
 }
@@ -169,6 +205,11 @@ type Store interface {
 	ListTasks(ctx context.Context, f TaskFilter) ([]Task, int, error)
 	// CompleteTask is transactional; returns a conflict if already completed.
 	CompleteTask(ctx context.Context, taskID int64, version int, rec *Record) error
+	CompleteTaskWithOutcome(ctx context.Context, taskID int64, version int, rec *Record, retryDate *time.Time) error
+	ListRetryChain(ctx context.Context, taskID int64) ([]Task, error)
+	ReassignTask(ctx context.Context, taskID int64, version int, toOwner, reason, operator string) (*TransferLog, error)
+	ListTransferHistory(ctx context.Context, f TransferFilter) ([]TransferLog, int, error)
+	RetryWorkloadStats(ctx context.Context, from, to time.Time) ([]RetryWorkload, error)
 	BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, error)
 
 	ListRecords(ctx context.Context, taskID int64) ([]Record, error)
