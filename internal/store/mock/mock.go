@@ -23,6 +23,8 @@ type Store struct {
 	tagCreated map[string]time.Time
 	pTags      map[int64]map[string]bool // patient id -> tag names
 	tTags      map[int64]map[string]bool // task id -> tag names
+	history    map[int64][]domain.PlanChangeHistory
+	clock      func() time.Time
 	nextID     int64
 }
 
@@ -32,11 +34,19 @@ func New() *Store {
 		tasks: map[int64]*domain.Task{}, records: map[int64]*domain.Record{},
 		tags: map[string]int64{}, tagCreated: map[string]time.Time{},
 		pTags: map[int64]map[string]bool{}, tTags: map[int64]map[string]bool{},
+		history: map[int64][]domain.PlanChangeHistory{},
 	}
 }
 
-func (s *Store) id() int64                             { s.nextID++; return s.nextID }
-func (s *Store) now() time.Time                        { return time.Now() }
+func (s *Store) id() int64 { s.nextID++; return s.nextID }
+func (s *Store) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+func (s *Store) WithNow(now func() time.Time) *Store   { s.clock = now; return s }
+func (s *Store) SetNow(now func() time.Time)           { s.clock = now }
 func (s *Store) Ping(context.Context) error            { return nil }
 func (s *Store) Migrate(context.Context, string) error { return nil }
 
@@ -219,15 +229,19 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*domain.Plan, error) {
 		return nil, errs.NotFound("plan %d not found", id)
 	}
 	cp := *p
-	set := map[string]bool{}
-	for _, t := range s.tasks {
-		if t.PlanID == id {
-			for n := range s.tTags[t.ID] {
-				set[n] = true
+	if p.Tags != nil {
+		cp.Tags = cloneStrs(p.Tags)
+	} else {
+		set := map[string]bool{}
+		for _, t := range s.tasks {
+			if t.PlanID == id {
+				for n := range s.tTags[t.ID] {
+					set[n] = true
+				}
 			}
 		}
+		cp.Tags = sortedKeys(set)
 	}
-	cp.Tags = sortedKeys(set)
 	return &cp, nil
 }
 
@@ -249,6 +263,132 @@ func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	}
 	s.plans[p.ID] = p
 	return nil
+}
+
+func (s *Store) planTasks(planID int64) []domain.Task {
+	var out []domain.Task
+	for _, t := range s.tasks {
+		if t.PlanID == planID {
+			cp := *t
+			cp.Tags = sortedKeys(s.tTags[t.ID])
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PlannedDate.Before(out[j].PlannedDate) })
+	return out
+}
+
+func (s *Store) PreviewPlanChange(ctx context.Context, planID int64, proposed *domain.Plan) (*domain.PlanChangePreview, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.plans[planID]
+	if !ok {
+		return nil, errs.NotFound("plan %d not found", planID)
+	}
+	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
+		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
+	}
+	cp := *cur
+	cp.Tags = cloneStrs(cur.Tags)
+	if cp.Tags == nil {
+		cp.Tags = sortedKeys(s.planTaskTags(planID))
+	}
+	pp := *proposed
+	pp.ID = planID
+	pp.PatientID = cur.PatientID
+	pp.Status = cur.Status
+	return domain.BuildPlanChangePreview(&cp, &pp, s.planTasks(planID), s.now()), nil
+}
+
+func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *domain.Plan, operator, reason string) (*domain.PlanChangeResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.plans[planID]
+	if !ok {
+		return nil, errs.NotFound("plan %d not found", planID)
+	}
+	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
+		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
+	}
+	old := *cur
+	old.Tags = cloneStrs(cur.Tags)
+	if old.Tags == nil {
+		old.Tags = sortedKeys(s.planTaskTags(planID))
+	}
+	pp := *proposed
+	pp.ID = planID
+	pp.PatientID = cur.PatientID
+	pp.Status = cur.Status
+	pp.Tags = append([]string(nil), proposed.Tags...)
+	preview := domain.BuildPlanChangePreview(&old, &pp, s.planTasks(planID), s.now())
+	now := s.now()
+	updated := pp
+	updated.Version = cur.Version + 1
+	updated.CreatedAt, updated.CreatedBy = cur.CreatedAt, cur.CreatedBy
+	updated.UpdatedAt, updated.UpdatedBy = now, operator
+	s.plans[planID] = &updated
+	*proposed = updated
+	s.ensureTags(pp.Tags)
+	result := &domain.PlanChangeResult{Plan: &updated, Stats: preview.Stats, RescheduleStats: preview.Stats}
+	for _, c := range preview.ToCancel {
+		if t := s.tasks[c.TaskID]; t != nil {
+			t.Status = domain.TaskCancelled
+			s.ensureTags(pp.Tags)
+			s.tTags[t.ID] = tagSet(pp.Tags)
+			t.Tags = append([]string(nil), pp.Tags...)
+			t.Version++
+			t.UpdatedAt = now
+			result.Cancelled = append(result.Cancelled, *t)
+		}
+	}
+	for _, c := range preview.ToAdjust {
+		if t := s.tasks[c.TaskID]; t != nil {
+			t.PlannedDate, t.OwnerID = c.PlannedDate, pp.OwnerID
+			t.Version++
+			t.UpdatedAt = now
+			s.ensureTags(pp.Tags)
+			s.tTags[t.ID] = tagSet(pp.Tags)
+			result.Adjusted = append(result.Adjusted, *t)
+		}
+	}
+	for _, c := range preview.ToAdd {
+		t := domain.Task{ID: s.id(), PlanID: planID, PatientID: pp.PatientID, OwnerID: pp.OwnerID, PlannedDate: c.PlannedDate, Status: domain.TaskPending, Version: 0, CreatedAt: now, UpdatedAt: now, Tags: append([]string(nil), pp.Tags...)}
+		s.tasks[t.ID] = &t
+		s.tTags[t.ID] = tagSet(pp.Tags)
+		result.Added = append(result.Added, t)
+	}
+	h := domain.PlanChangeHistory{ID: s.id(), PlanID: planID, Operator: operator, ChangedBy: operator, Reason: reason, ChangeReason: reason, ChangedAt: now, CreatedAt: now, Before: planData(&old), After: planData(&updated), BeforeOwnerID: old.OwnerID, AfterOwnerID: updated.OwnerID, ChangeContent: map[string]any{"stats": preview.Stats, "before": planData(&old), "after": planData(&updated)}}
+	s.history[planID] = append(s.history[planID], h)
+	result.History = &h
+	return result, nil
+}
+
+func (s *Store) planTaskTags(planID int64) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range s.tasks {
+		if t.PlanID == planID {
+			for n := range s.tTags[t.ID] {
+				out[n] = true
+			}
+		}
+	}
+	return out
+}
+func planData(p *domain.Plan) domain.PlanChangeData {
+	return domain.PlanChangeData{Name: p.Name, IntervalDays: p.IntervalDays, StartDate: p.StartDate, EndDate: p.EndDate, OwnerID: p.OwnerID, Notes: p.Notes, Tags: append([]string(nil), p.Tags...)}
+}
+func (s *Store) ListPlanChangeHistory(ctx context.Context, planID int64) ([]domain.PlanChangeHistory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.plans[planID]; !ok {
+		return nil, errs.NotFound("plan %d not found", planID)
+	}
+	out := append([]domain.PlanChangeHistory(nil), s.history[planID]...)
+	for i := range out {
+		out[i].Before.Tags = cloneStrs(out[i].Before.Tags)
+		out[i].After.Tags = cloneStrs(out[i].After.Tags)
+	}
+	return out, nil
 }
 
 func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op string) error {
@@ -311,6 +451,9 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 	defer s.mu.Unlock()
 	var sel []*domain.Task
 	for _, t := range s.tasks {
+		if f.PlanID != 0 && t.PlanID != f.PlanID {
+			continue
+		}
 		if f.OwnerID != "" && t.OwnerID != f.OwnerID {
 			continue
 		}
@@ -417,6 +560,10 @@ func (s *Store) Stats(ctx context.Context, from, to time.Time) (*domain.Stats, e
 	work := map[string]*domain.OwnerWorkload{}
 	for _, t := range s.tasks {
 		if t.PlannedDate.Before(from) || t.PlannedDate.After(to) {
+			continue
+		}
+		if t.Status == domain.TaskCancelled {
+			st.Cancelled++
 			continue
 		}
 		st.Total++

@@ -17,6 +17,9 @@
 - **统计**：返回日期范围内完成率、逾期数、各负责人工作量（总数 / 完成 / 逾期 / 完成率）。
 - **并发**：更新接口基于 `version` 字段做乐观并发冲突检查；计划+任务生成、任务完成均
   使用数据库事务。
+- **计划变更与重排**：计划负责人、日期、间隔或标签变化可先预览新增 / 调整 / 取消任务，
+  再由确认接口在同一事务中更新计划、重排未来任务并写入变更历史。已完成任务和执行记录
+  永久保留，移出新范围的未完成任务标记为 `cancelled`；取消任务支持列表筛选且不计入负责人工作量。
 - **审计**：所有业务表记录 `created_at` / `updated_at` / `created_by` / `updated_by`
   （操作者来自请求头 `X-Operator`，默认 `system`）。
 - **基础设施**：统一错误响应、健康检查 (`/healthz` `/readyz`)、内嵌迁移脚本（启动自动
@@ -183,6 +186,30 @@ curl -s -X PATCH localhost:8102/api/plans/1 -H 'Content-Type: application/json' 
   -d '{"name":"每周血压随访(改)","interval_days":7,"start_date":"2026-06-16","end_date":"2026-07-07","owner_id":"nurse01","version":0}'
 curl -s -X POST 'localhost:8102/api/plans/1/archive?version=1' -H 'X-Operator: admin'
 ```
+
+### 计划变更与未来任务重排
+
+变更请求沿用计划字段并携带当前 `version`。预览不会写入数据；确认必须提供变更原因，
+并建议带上 `X-Operator` 操作者标识：
+
+```bash
+# 预览
+curl -s -X POST localhost:8102/api/plans/1/change-preview \
+  -H 'Content-Type: application/json' -H 'X-Operator: dr002' \
+  -d '{"owner_id":"nurse02","interval_days":5,"start_date":"2026-06-16","end_date":"2026-07-10","tags":["cardio"],"version":0}'
+
+# 确认（计划、未来任务和审计历史同一事务提交）
+curl -s -X POST localhost:8102/api/plans/1/change-confirm \
+  -H 'Content-Type: application/json' -H 'X-Operator: dr002' \
+  -d '{"owner_id":"nurse02","interval_days":5,"start_date":"2026-06-16","end_date":"2026-07-10","tags":["cardio"],"version":0,"reason":"调整随访频次"}'
+
+# 查看变更历史；查看取消任务
+curl -s localhost:8102/api/plans/1/change-history
+curl -s 'localhost:8102/api/tasks?status=cancelled&plan_id=1'
+```
+
+预览结果中的 `to_add`、`to_adjust`、`to_cancel` 和 `stats` 分别表示待新增、待调整、
+待取消任务及重排统计（`added` / `adjusted` / `cancelled` / `unchanged`）。
 
 ### 随访任务
 

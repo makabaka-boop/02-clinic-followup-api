@@ -35,6 +35,19 @@ func (h *Handler) Router() http.Handler {
 	mux.HandleFunc("POST /api/plans", h.createPlan)
 	mux.HandleFunc("GET /api/plans/{id}", h.getPlan)
 	mux.HandleFunc("PATCH /api/plans/{id}", h.updatePlan)
+	mux.HandleFunc("POST /api/plans/{id}/change-preview", h.previewPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/preview", h.previewPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/preview-change", h.previewPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/change/preview", h.previewPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/change-confirm", h.confirmPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/confirm", h.confirmPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/confirm-change", h.confirmPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/reschedule/preview", h.previewPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/reschedule/confirm", h.confirmPlanChange)
+	mux.HandleFunc("POST /api/plans/{id}/change/confirm", h.confirmPlanChange)
+	mux.HandleFunc("GET /api/plans/{id}/changes", h.listPlanChangeHistory)
+	mux.HandleFunc("GET /api/plans/{id}/history", h.listPlanChangeHistory)
+	mux.HandleFunc("GET /api/plans/{id}/change-history", h.listPlanChangeHistory)
 	mux.HandleFunc("POST /api/plans/{id}/archive", h.archivePlan)
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", h.getTask)
@@ -193,6 +206,9 @@ type planReq struct {
 	Notes        string   `json:"notes"`
 	Tags         []string `json:"tags"`
 	Version      int      `json:"version"`
+	Reason       string   `json:"reason"`
+	ChangeReason string   `json:"change_reason"`
+	Operator     string   `json:"operator"`
 }
 
 func (h *Handler) createPlan(w http.ResponseWriter, r *http.Request) {
@@ -254,6 +270,120 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, plan)
 }
 
+func (h *Handler) previewPlanChange(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req planReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	p, err := h.buildChangePlan(r.Context(), id, &req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	p.ID = id
+	preview, err := h.svc.PreviewPlanChange(r.Context(), p)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, preview)
+}
+
+func (h *Handler) confirmPlanChange(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req planReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	reason := req.Reason
+	if strings.TrimSpace(reason) == "" {
+		reason = req.ChangeReason
+	}
+	if strings.TrimSpace(reason) == "" {
+		writeErr(w, errs.Validation("reason is required for plan change"))
+		return
+	}
+	p, err := h.buildChangePlan(r.Context(), id, &req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	p.ID = id
+	op := operator(r)
+	if op == "system" && strings.TrimSpace(req.Operator) != "" {
+		op = strings.TrimSpace(req.Operator)
+	}
+	result, err := h.svc.ConfirmPlanChange(r.Context(), p, op, reason)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, result)
+}
+
+// buildChangePlan accepts either a full plan payload or a partial patch. The
+// current values fill omitted fields, while an explicit empty tags array still
+// clears tags.
+func (h *Handler) buildChangePlan(ctx context.Context, id int64, req *planReq) (*domain.Plan, error) {
+	cur, err := h.svc.Store().GetPlan(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	p, err := buildPlan(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.Name == "" {
+		p.Name = cur.Name
+	}
+	if req.IntervalDays == 0 {
+		p.IntervalDays = cur.IntervalDays
+	}
+	if req.StartDate == "" {
+		p.StartDate = cur.StartDate
+	}
+	if req.EndDate == "" {
+		p.EndDate = cur.EndDate
+	}
+	if req.OwnerID == "" {
+		p.OwnerID = cur.OwnerID
+	}
+	if req.Notes == "" {
+		p.Notes = cur.Notes
+	}
+	if req.Tags == nil {
+		p.Tags = append([]string(nil), cur.Tags...)
+	}
+	p.Version = req.Version
+	p.ID = id
+	return p, nil
+}
+
+func (h *Handler) listPlanChangeHistory(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	items, err := h.svc.ListPlanChangeHistory(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, domain.Page{Data: items, Total: len(items), Page: 1, PerPage: len(items)})
+}
+
 func (h *Handler) listPlans(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
@@ -306,7 +436,7 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	from, _ := parseDate(q.Get("planned_from"))
 	to, _ := parseDate(q.Get("planned_to"))
 	f := domain.TaskFilter{
-		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
+		PlanID: int64(atoiDefault(q.Get("plan_id"), 0)), OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
 		Tags: parseTags(q.Get("tags")), Page: page, PerPage: perPage,
 	}

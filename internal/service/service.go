@@ -25,6 +25,9 @@ func New(store domain.Store, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
+	if clocked, ok := store.(interface{ SetNow(func() time.Time) }); ok {
+		clocked.SetNow(now)
+	}
 	return &Service{store: store, now: now}
 }
 
@@ -100,6 +103,52 @@ func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	return s.store.UpdatePlan(ctx, p)
 }
 
+func (s *Service) PreviewPlanChange(ctx context.Context, p *domain.Plan) (*domain.PlanChangePreview, error) {
+	if err := validatePlanChange(p); err != nil {
+		return nil, err
+	}
+	return s.store.PreviewPlanChange(ctx, p.ID, p)
+}
+
+func (s *Service) ConfirmPlanChange(ctx context.Context, p *domain.Plan, operator, reason string) (*domain.PlanChangeResult, error) {
+	if err := validatePlanChange(p); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(reason) == "" {
+		return nil, errs.Validation("reason is required for plan change")
+	}
+	if len(reason) > domain.MaxNotesLength {
+		return nil, errs.Validation("reason must be at most %d characters", domain.MaxNotesLength)
+	}
+	return s.store.ApplyPlanChange(ctx, p.ID, p, strings.TrimSpace(operator), strings.TrimSpace(reason))
+}
+
+func (s *Service) ListPlanChangeHistory(ctx context.Context, id int64) ([]domain.PlanChangeHistory, error) {
+	return s.store.ListPlanChangeHistory(ctx, id)
+}
+
+func (s *Service) PreviewPlanUpdate(ctx context.Context, p *domain.Plan) (*domain.PlanChangePreview, error) {
+	return s.PreviewPlanChange(ctx, p)
+}
+
+func (s *Service) ConfirmPlanUpdate(ctx context.Context, p *domain.Plan, operator, reason string) (*domain.PlanChangeResult, error) {
+	return s.ConfirmPlanChange(ctx, p, operator, reason)
+}
+
+func validatePlanChange(p *domain.Plan) error {
+	if p.ID <= 0 {
+		return errs.Invalid("plan id is required")
+	}
+	if err := validatePlan(p); err != nil {
+		return err
+	}
+	if p.EndDate.Before(p.StartDate) {
+		return errs.Validation("end_date must not be earlier than start_date")
+	}
+	p.Tags = normaliseTags(p.Tags)
+	return nil
+}
+
 func validatePlan(p *domain.Plan) error {
 	p.Name = strings.TrimSpace(p.Name)
 	p.OwnerID = strings.TrimSpace(p.OwnerID)
@@ -139,6 +188,10 @@ func GenerateTasks(plan *domain.Plan) []domain.Task {
 	}
 	return tasks
 }
+
+// GenerateRescheduledTasks intentionally shares the inclusive date rule with
+// initial plan creation; the end date itself is a valid follow-up day.
+func GenerateRescheduledTasks(plan *domain.Plan) []domain.Task { return GenerateTasks(plan) }
 
 func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
 	rec.Result = strings.TrimSpace(rec.Result)

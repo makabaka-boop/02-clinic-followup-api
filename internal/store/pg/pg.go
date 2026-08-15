@@ -7,6 +7,7 @@ package pg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,6 +43,7 @@ type Store struct {
 func New(db *sql.DB) *Store { return &Store{db: db, now: time.Now} }
 
 func (s *Store) WithNow(now func() time.Time) *Store { s.now = now; return s }
+func (s *Store) SetNow(now func() time.Time)         { s.now = now }
 
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
@@ -251,6 +253,182 @@ RETURNING version,updated_at`,
 	return nil
 }
 
+func (s *Store) PreviewPlanChange(ctx context.Context, planID int64, proposed *domain.Plan) (*domain.PlanChangePreview, error) {
+	cur, err := s.GetPlan(ctx, planID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
+		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
+	}
+	items, _, err := s.ListTasks(ctx, domain.TaskFilter{PlanID: planID, Page: 1, PerPage: domain.MaxGeneratedTasks})
+	if err != nil {
+		return nil, err
+	}
+	pp := *proposed
+	pp.ID, pp.PatientID, pp.Status = planID, cur.PatientID, cur.Status
+	return domain.BuildPlanChangePreview(cur, &pp, items, s.now()), nil
+}
+
+func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *domain.Plan, operator, reason string) (*domain.PlanChangeResult, error) {
+	var result *domain.PlanChangeResult
+	err := s.inTx(ctx, func(q DBTX) error {
+		cur, err := loadPlan(ctx, q, planID, true)
+		if err != nil {
+			return err
+		}
+		if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
+			return errs.Conflict("plan was modified, archived, or version mismatch")
+		}
+		tasks, err := loadPlanTasks(ctx, q, planID)
+		if err != nil {
+			return err
+		}
+		pp := *proposed
+		pp.ID, pp.PatientID, pp.Status = planID, cur.PatientID, cur.Status
+		preview := domain.BuildPlanChangePreview(cur, &pp, tasks, s.now())
+		now := s.now()
+		var updated domain.Plan
+		if err := q.QueryRowContext(ctx, `UPDATE plans SET name=$1,interval_days=$2,start_date=$3,end_date=$4,owner_id=$5,notes=$6,updated_by=$7,updated_at=$8,version=version+1 WHERE id=$9 AND version=$10 AND status=$11 RETURNING id,patient_id,name,interval_days,start_date,end_date,owner_id,status,notes,version,created_at,updated_at,created_by,updated_by`,
+			pp.Name, pp.IntervalDays, pp.StartDate, pp.EndDate, pp.OwnerID, pp.Notes, operator, now, planID, proposed.Version, domain.StatusActive).Scan(&updated.ID, &updated.PatientID, &updated.Name, &updated.IntervalDays, &updated.StartDate, &updated.EndDate, &updated.OwnerID, &updated.Status, &updated.Notes, &updated.Version, &updated.CreatedAt, &updated.UpdatedAt, &updated.CreatedBy, &updated.UpdatedBy); err != nil {
+			return pgErr(err)
+		}
+		updated.Tags = append([]string(nil), pp.Tags...)
+		*proposed = updated
+		result = &domain.PlanChangeResult{Plan: &updated, Stats: preview.Stats, RescheduleStats: preview.Stats}
+		for _, c := range preview.ToCancel {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=$2,version=version+1 WHERE id=$3 AND status<>$4`, domain.TaskCancelled, now, c.TaskID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+			if err := setEntityTags(ctx, q, "task", c.TaskID, pp.Tags); err != nil {
+				return err
+			}
+			if t, ok := findTask(tasks, c.TaskID); ok {
+				t.Status = domain.TaskCancelled
+				t.Version++
+				t.UpdatedAt = now
+				result.Cancelled = append(result.Cancelled, *t)
+			}
+		}
+		for _, c := range preview.ToAdjust {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET planned_date=$1,owner_id=$2,updated_at=$3,version=version+1 WHERE id=$4 AND status<>$5`, c.PlannedDate, pp.OwnerID, now, c.TaskID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+			if err := setEntityTags(ctx, q, "task", c.TaskID, pp.Tags); err != nil {
+				return err
+			}
+			if t, ok := findTask(tasks, c.TaskID); ok {
+				t.PlannedDate = c.PlannedDate
+				t.OwnerID = pp.OwnerID
+				t.Tags = append([]string(nil), pp.Tags...)
+				t.Version++
+				t.UpdatedAt = now
+				result.Adjusted = append(result.Adjusted, *t)
+			}
+		}
+		for _, c := range preview.ToAdd {
+			var t domain.Task
+			if err := q.QueryRowContext(ctx, `INSERT INTO tasks(plan_id,patient_id,owner_id,planned_date,status,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$6) RETURNING id,version,created_at,updated_at`, planID, pp.PatientID, pp.OwnerID, c.PlannedDate, domain.TaskPending, now).Scan(&t.ID, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
+				return pgErr(err)
+			}
+			t.PlanID, t.PatientID, t.OwnerID, t.PlannedDate, t.Status, t.Tags = planID, pp.PatientID, pp.OwnerID, c.PlannedDate, domain.TaskPending, append([]string(nil), pp.Tags...)
+			if err := setEntityTags(ctx, q, "task", t.ID, pp.Tags); err != nil {
+				return err
+			}
+			result.Added = append(result.Added, t)
+		}
+		beforeJSON, _ := json.Marshal(planData(cur))
+		afterJSON, _ := json.Marshal(planData(&updated))
+		content := map[string]any{"stats": preview.Stats, "before": planData(cur), "after": planData(&updated)}
+		contentJSON, _ := json.Marshal(content)
+		var h domain.PlanChangeHistory
+		if err := q.QueryRowContext(ctx, `INSERT INTO plan_change_histories(plan_id,operator,reason,changed_at,before_data,after_data,before_owner_id,after_owner_id,change_content) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,changed_at`, planID, operator, reason, now, beforeJSON, afterJSON, cur.OwnerID, updated.OwnerID, contentJSON).Scan(&h.ID, &h.ChangedAt); err != nil {
+			return pgErr(err)
+		}
+		h.PlanID, h.Operator, h.ChangedBy, h.Reason, h.ChangeReason, h.ChangedAt, h.CreatedAt, h.Before, h.After, h.BeforeOwnerID, h.AfterOwnerID, h.ChangeContent = planID, operator, operator, reason, reason, now, now, planData(cur), planData(&updated), cur.OwnerID, updated.OwnerID, content
+		result.History = &h
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListPlanChangeHistory(ctx context.Context, planID int64) ([]domain.PlanChangeHistory, error) {
+	if _, err := s.GetPlan(ctx, planID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,plan_id,operator,reason,changed_at,before_data,after_data,before_owner_id,after_owner_id,change_content FROM plan_change_histories WHERE plan_id=$1 ORDER BY changed_at DESC,id DESC`, planID)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var out []domain.PlanChangeHistory
+	for rows.Next() {
+		var h domain.PlanChangeHistory
+		var beforeJSON, afterJSON, contentJSON []byte
+		if err := rows.Scan(&h.ID, &h.PlanID, &h.Operator, &h.Reason, &h.ChangedAt, &beforeJSON, &afterJSON, &h.BeforeOwnerID, &h.AfterOwnerID, &contentJSON); err != nil {
+			return nil, pgErr(err)
+		}
+		_ = json.Unmarshal(beforeJSON, &h.Before)
+		_ = json.Unmarshal(afterJSON, &h.After)
+		_ = json.Unmarshal(contentJSON, &h.ChangeContent)
+		out = append(out, h)
+	}
+	return out, pgErr(rows.Err())
+}
+
+func planData(p *domain.Plan) domain.PlanChangeData {
+	return domain.PlanChangeData{Name: p.Name, IntervalDays: p.IntervalDays, StartDate: p.StartDate, EndDate: p.EndDate, OwnerID: p.OwnerID, Notes: p.Notes, Tags: append([]string(nil), p.Tags...)}
+}
+func loadPlan(ctx context.Context, q DBTX, id int64, lock bool) (*domain.Plan, error) {
+	p := &domain.Plan{}
+	suffix := ""
+	if lock {
+		suffix = " FOR UPDATE"
+	}
+	err := q.QueryRowContext(ctx, `SELECT id,patient_id,name,interval_days,start_date,end_date,owner_id,status,notes,version,created_at,updated_at,created_by,updated_by FROM plans WHERE id=$1`+suffix, id).Scan(&p.ID, &p.PatientID, &p.Name, &p.IntervalDays, &p.StartDate, &p.EndDate, &p.OwnerID, &p.Status, &p.Notes, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.CreatedBy, &p.UpdatedBy)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	tags, err := planTags(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	p.Tags = tags
+	return p, nil
+}
+func loadPlanTasks(ctx context.Context, q DBTX, planID int64) ([]domain.Task, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,record_id,version,created_at,updated_at FROM tasks WHERE plan_id=$1 ORDER BY planned_date,id FOR UPDATE`, planID)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var out []domain.Task
+	for rows.Next() {
+		var t domain.Task
+		if err := rows.Scan(&t.ID, &t.PlanID, &t.PatientID, &t.OwnerID, &t.PlannedDate, &t.Status, &t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, pgErr(err)
+		}
+		tags, err := entityTags(ctx, q, "task", t.ID)
+		if err != nil {
+			return nil, err
+		}
+		t.Tags = tags
+		out = append(out, t)
+	}
+	return out, pgErr(rows.Err())
+}
+func findTask(tasks []domain.Task, id int64) (*domain.Task, bool) {
+	for i := range tasks {
+		if tasks[i].ID == id {
+			return &tasks[i], true
+		}
+	}
+	return nil, false
+}
+
 func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),
 version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
@@ -326,6 +504,11 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 	f.Page, f.PerPage = normalizePaging(f.Page, f.PerPage)
 	where, args := []string{"1=1"}, []any{}
 	i := 1
+	if f.PlanID != 0 {
+		where = append(where, fmt.Sprintf("t.plan_id=$%d", i))
+		args = append(args, f.PlanID)
+		i++
+	}
 	if f.OwnerID != "" {
 		where = append(where, fmt.Sprintf("t.owner_id=$%d", i))
 		args = append(args, f.OwnerID)
@@ -468,12 +651,15 @@ func (s *Store) ListTags(ctx context.Context) ([]domain.Tag, error) {
 
 func (s *Store) Stats(ctx context.Context, from, to time.Time) (*domain.Stats, error) {
 	st := &domain.Stats{From: from, To: to}
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE status=$1),
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE status<>$6),COUNT(*) FILTER (WHERE status=$1),
 COUNT(*) FILTER (WHERE status=$2),COUNT(*) FILTER (WHERE status=$3)
 FROM tasks WHERE planned_date BETWEEN $4 AND $5`,
-		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to,
+		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to, domain.TaskCancelled,
 	).Scan(&st.Total, &st.Completed, &st.Overdue, &st.Pending)
 	if err != nil {
+		return nil, pgErr(err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE planned_date BETWEEN $1 AND $2 AND status=$3`, from, to, domain.TaskCancelled).Scan(&st.Cancelled); err != nil {
 		return nil, pgErr(err)
 	}
 	if st.Total > 0 {
@@ -481,8 +667,8 @@ FROM tasks WHERE planned_date BETWEEN $4 AND $5`,
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT owner_id,COUNT(*),COUNT(*) FILTER (WHERE status=$1),
 COUNT(*) FILTER (WHERE status=$2),COUNT(*) FILTER (WHERE status=$3)
-FROM tasks WHERE planned_date BETWEEN $4 AND $5 GROUP BY owner_id ORDER BY COUNT(*) DESC`,
-		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to)
+FROM tasks WHERE planned_date BETWEEN $4 AND $5 AND status<>$6 GROUP BY owner_id ORDER BY COUNT(*) DESC`,
+		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to, domain.TaskCancelled)
 	if err != nil {
 		return nil, pgErr(err)
 	}
