@@ -243,5 +243,301 @@ func TestInvalidJSON(t *testing.T) {
 	}
 }
 
+// --- Issue 1: patient PATCH is a true partial update ---
+func TestPatientPATCHPreservesUnsubmittedFields(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	id := createPatient(t, r)
+
+	// PATCH only the name; gender, birth_date, notes, tags should be preserved.
+	w := do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"name":"New Name","version":0}`)
+	if w.Code != 200 {
+		t.Fatalf("patch: %d %s", w.Code, w.Body.String())
+	}
+	var p domain.Patient
+	json.Unmarshal(w.Body.Bytes(), &p)
+	if p.Gender != "male" {
+		t.Errorf("gender cleared: %q", p.Gender)
+	}
+	if len(p.Tags) != 1 || p.Tags[0] != "diabetes" {
+		t.Errorf("tags cleared: %v", p.Tags)
+	}
+	if p.Status != "active" {
+		t.Errorf("status cleared: %q", p.Status)
+	}
+}
+
+// --- Issue 2: archived patient cannot be updated or reactivated ---
+func TestArchivedPatientCannotBeUpdated(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	id := createPatient(t, r)
+	w := do(t, r, "POST", "/api/patients/"+itoa(id)+"/archive?version=0", "")
+	if w.Code != 200 {
+		t.Fatalf("archive: %d %s", w.Code, w.Body.String())
+	}
+	w = do(t, r, "GET", "/api/patients/"+itoa(id), "")
+	var p domain.Patient
+	json.Unmarshal(w.Body.Bytes(), &p)
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"name":"Reactivated","version":`+itoaI(p.Version)+`}`)
+	if w.Code == 200 {
+		t.Fatalf("expected error updating archived patient, got 200")
+	}
+}
+
+func TestPatientStatusValidation(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	id := createPatient(t, r)
+	w := do(t, r, "GET", "/api/patients/"+itoa(id), "")
+	var p domain.Patient
+	json.Unmarshal(w.Body.Bytes(), &p)
+	w = do(t, r, "PATCH", "/api/patients/"+itoa(id),
+		`{"status":"frozen","version":`+itoaI(p.Version)+`}`)
+	if w.Code != 422 {
+		t.Fatalf("expected 422 for invalid status, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- Issue 3: plan PATCH syncs tasks and creates history ---
+func TestPlanPatchSyncsTasks(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"Weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-06-23","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+	patchBody := `{"interval_days":7,"start_date":"2026-06-16","end_date":"2026-06-23",` +
+		`"owner_id":"dr2","version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), patchBody)
+	if w.Code != 200 {
+		t.Fatalf("patch plan: %d %s", w.Code, w.Body.String())
+	}
+	tasks, _, _ := h.svc.Store().ListTasks(context.Background(), domain.TaskFilter{PlanID: plan.ID, PerPage: 100})
+	for _, tk := range tasks {
+		if tk.Status == domain.TaskPending && tk.OwnerID != "dr2" {
+			t.Errorf("task %d owner not synced: %s", tk.ID, tk.OwnerID)
+		}
+	}
+	history, _ := h.svc.Store().ListPlanChangeHistory(context.Background(), plan.ID)
+	if len(history) == 0 {
+		t.Errorf("expected change history after plan PATCH")
+	}
+}
+
+// --- Issue 4: cancelled tasks don't block regeneration on re-expand ---
+func TestCancelledTaskDoesNotBlockRegeneration(t *testing.T) {
+	h, st := newAPI(t)
+	pid := createPatient(t, h.Router())
+	plan := &domain.Plan{
+		PatientID: pid, Name: "p", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan, service.GenerateTasks(plan))
+	// Shrink the plan to cancel future tasks.
+	shrink := &domain.Plan{ID: plan.ID, Version: plan.Version, Name: plan.Name, IntervalDays: 7,
+		StartDate: plan.StartDate, EndDate: plan.StartDate, OwnerID: plan.OwnerID}
+	_, err := st.ApplyPlanChange(context.Background(), plan.ID, shrink, "op", "shrink")
+	if err != nil {
+		t.Fatalf("shrink: %v", err)
+	}
+	// Re-expand to original range; cancelled tasks should not block regeneration.
+	expand := &domain.Plan{ID: plan.ID, Version: plan.Version + 1, Name: plan.Name, IntervalDays: 7,
+		StartDate: plan.StartDate, EndDate: time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC), OwnerID: plan.OwnerID}
+	res, err := st.ApplyPlanChange(context.Background(), plan.ID, expand, "op", "expand")
+	if err != nil {
+		t.Fatalf("re-expand: %v", err)
+	}
+	if len(res.Added) == 0 {
+		t.Fatalf("expected tasks to be regenerated after re-expand, got 0 added")
+	}
+}
+
+// --- Issue 5: cancelled task cannot be completed ---
+func TestCancelledTaskCannotBeCompleted(t *testing.T) {
+	h, st := newAPI(t)
+	pid := createPatient(t, h.Router())
+	plan := &domain.Plan{
+		PatientID: pid, Name: "p", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan, service.GenerateTasks(plan))
+	tasks, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{PlanID: plan.ID, PerPage: 100})
+	if err := st.ArchivePlan(context.Background(), plan.ID, plan.Version, "op"); err != nil {
+		t.Fatal(err)
+	}
+	err := st.CompleteTask(context.Background(), tasks[0].ID, tasks[0].Version, &domain.Record{Result: "ok", ContactMethod: "phone"})
+	if err == nil {
+		t.Fatal("expected error completing cancelled task")
+	}
+}
+
+// --- Issue 6: archived patient/plan tasks are cancelled ---
+func TestArchivePatientCancelsTasks(t *testing.T) {
+	h, st := newAPI(t)
+	pid := createPatient(t, h.Router())
+	plan := &domain.Plan{
+		PatientID: pid, Name: "p", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 7, 7, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan, service.GenerateTasks(plan))
+	if err := st.ArchivePatient(context.Background(), pid, 0, "op"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{PlanID: plan.ID, PerPage: 100})
+	for _, tk := range tasks {
+		if tk.Status == domain.TaskPending || tk.Status == domain.TaskOverdue {
+			t.Errorf("task %d still open after patient archive: %s", tk.ID, tk.Status)
+		}
+	}
+}
+
+func TestArchivePlanCancelsTasks(t *testing.T) {
+	h, st := newAPI(t)
+	pid := createPatient(t, h.Router())
+	plan := &domain.Plan{
+		PatientID: pid, Name: "p", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 7, 7, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan, service.GenerateTasks(plan))
+	if err := st.ArchivePlan(context.Background(), plan.ID, plan.Version, "op"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, _ := st.ListTasks(context.Background(), domain.TaskFilter{PlanID: plan.ID, PerPage: 100})
+	for _, tk := range tasks {
+		if tk.Status == domain.TaskPending || tk.Status == domain.TaskOverdue {
+			t.Errorf("task %d still open after plan archive: %s", tk.ID, tk.Status)
+		}
+	}
+}
+
+// --- Issue 9: multi-tag filter uses AND semantics ---
+func TestMultiTagFilterANDSemantics(t *testing.T) {
+	h, st := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	plan1 := &domain.Plan{
+		PatientID: pid, Name: "p1", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Tags: []string{"a"}, Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan1, service.GenerateTasks(plan1))
+	plan2 := &domain.Plan{
+		PatientID: pid, Name: "p2", IntervalDays: 7,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Tags: []string{"a", "b"}, Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan2, service.GenerateTasks(plan2))
+	w := do(t, r, "GET", "/api/tasks?tags=a,b", "")
+	if w.Code != 200 {
+		t.Fatalf("list tasks: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 1 {
+		t.Fatalf("expected 1 task with both tags, got %d", pg.Total)
+	}
+}
+
+// --- Issue 10: invalid query params are rejected ---
+func TestInvalidPlanIDParam(t *testing.T) {
+	h, _ := newAPI(t)
+	w := do(t, h.Router(), "GET", "/api/tasks?plan_id=abc", "")
+	if w.Code != 400 {
+		t.Fatalf("expected 400 for invalid plan_id, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestZeroPlanIDParam(t *testing.T) {
+	h, _ := newAPI(t)
+	w := do(t, h.Router(), "GET", "/api/tasks?plan_id=0", "")
+	if w.Code != 400 {
+		t.Fatalf("expected 400 for zero plan_id, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestInvalidPlannedFromParam(t *testing.T) {
+	h, _ := newAPI(t)
+	w := do(t, h.Router(), "GET", "/api/tasks?planned_from=not-a-date", "")
+	if w.Code != 400 {
+		t.Fatalf("expected 400 for invalid planned_from, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- Issue 11: stats from > to validation ---
+func TestStatsFromAfterTo(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "GET", "/api/stats?from=2026-07-01&to=2026-06-01", "")
+	if w.Code != 422 {
+		t.Fatalf("expected 422 for from > to, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- Issue 12: list records for non-existent task returns 404 ---
+func TestListRecordsNotFound(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "GET", "/api/tasks/99999/records", "")
+	if w.Code != 404 {
+		t.Fatalf("expected 404 for non-existent task records, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- Issue 12: archive non-existent patient/plan returns 404, not 409 ---
+func TestArchiveNonExistentPatient(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "POST", "/api/patients/99999/archive?version=0", "")
+	if w.Code != 404 {
+		t.Fatalf("expected 404 for non-existent patient archive, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestArchiveNonExistentPlan(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	w := do(t, r, "POST", "/api/plans/99999/archive?version=0", "")
+	if w.Code != 404 {
+		t.Fatalf("expected 404 for non-existent plan archive, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- Issue 13: plan change rejects excessive task count ---
+func TestPlanChangeRejectsExcessiveTasks(t *testing.T) {
+	h, st := newAPI(t)
+	pid := createPatient(t, h.Router())
+	plan := &domain.Plan{
+		PatientID: pid, Name: "p", IntervalDays: 1,
+		StartDate: time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC),
+		OwnerID:   "dr1", Status: domain.StatusActive,
+	}
+	st.CreatePlanWithTasks(context.Background(), plan, service.GenerateTasks(plan))
+	huge := &domain.Plan{ID: plan.ID, Version: plan.Version, Name: plan.Name, IntervalDays: 1,
+		StartDate: plan.StartDate, EndDate: plan.StartDate.AddDate(4, 0, 0), OwnerID: plan.OwnerID}
+	_, err := st.ApplyPlanChange(context.Background(), plan.ID, huge, "op", "expand")
+	if err == nil {
+		t.Fatal("expected error for excessive task count")
+	}
+}
+
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 func itoaI(n int) string  { return strconv.Itoa(n) }

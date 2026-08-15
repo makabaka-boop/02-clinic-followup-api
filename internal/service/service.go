@@ -45,6 +45,13 @@ func (s *Service) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	if err := validatePatient(p); err != nil {
 		return err
 	}
+	cur, err := s.store.GetPatient(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Status == domain.StatusArchived {
+		return errs.Validation("patient %d is archived; cannot be updated or reactivated", p.ID)
+	}
 	return s.store.UpdatePatient(ctx, p)
 }
 
@@ -59,6 +66,9 @@ func validatePatient(p *domain.Patient) error {
 	}
 	if len(p.Notes) > domain.MaxNotesLength {
 		return errs.Validation("notes must be at most %d characters", domain.MaxNotesLength)
+	}
+	if p.Status != "" && p.Status != domain.StatusActive && p.Status != domain.StatusArchived {
+		return errs.Validation("status must be 'active' or 'archived'")
 	}
 	return nil
 }
@@ -100,7 +110,22 @@ func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	if p.EndDate.Before(p.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
-	return s.store.UpdatePlan(ctx, p)
+	if n := domain.CountGeneratedTasks(p); n > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+	}
+	p.Tags = normaliseTags(p.Tags)
+	// Route through the plan-change mechanism so tasks are synced and an
+	// audit record is created, keeping plan and task data consistent.
+	operator := p.UpdatedBy
+	if operator == "" {
+		operator = "system"
+	}
+	result, err := s.store.ApplyPlanChange(ctx, p.ID, p, operator, "plan updated")
+	if err != nil {
+		return err
+	}
+	*p = *result.Plan
+	return nil
 }
 
 func (s *Service) PreviewPlanChange(ctx context.Context, p *domain.Plan) (*domain.PlanChangePreview, error) {
@@ -144,6 +169,9 @@ func validatePlanChange(p *domain.Plan) error {
 	}
 	if p.EndDate.Before(p.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
+	}
+	if n := domain.CountGeneratedTasks(p); n > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
 	}
 	p.Tags = normaliseTags(p.Tags)
 	return nil

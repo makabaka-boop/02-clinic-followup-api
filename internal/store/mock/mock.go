@@ -105,6 +105,9 @@ func (s *Store) CreatePatient(ctx context.Context, p *domain.Patient) error {
 	s.ensureTags(p.Tags)
 	s.pTags[p.ID] = tagSet(p.Tags)
 	p.Tags = sortedKeys(s.pTags[p.ID])
+	if p.Status == domain.StatusArchived {
+		s.cancelOpenTasksForPatient(p.ID)
+	}
 	return nil
 }
 
@@ -126,6 +129,9 @@ func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	cur, ok := s.patients[p.ID]
 	if !ok {
 		return errs.NotFound("patient %d not found", p.ID)
+	}
+	if cur.Status == domain.StatusArchived {
+		return errs.Validation("patient %d is archived; cannot be updated or reactivated", p.ID)
 	}
 	if cur.Version != p.Version {
 		return errs.Conflict("patient was modified by another user (version mismatch)")
@@ -157,7 +163,22 @@ func (s *Store) ArchivePatient(ctx context.Context, id int64, version int, op st
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	s.cancelOpenTasksForPatient(id)
 	return nil
+}
+
+// cancelOpenTasksForPatient cancels all pending/overdue tasks belonging to a
+// patient so they stop ageing, cannot be completed, and are excluded from
+// stats totals after the patient is archived.
+func (s *Store) cancelOpenTasksForPatient(patientID int64) {
+	now := s.now()
+	for _, t := range s.tasks {
+		if t.PatientID == patientID && (t.Status == domain.TaskPending || t.Status == domain.TaskOverdue) {
+			t.Status = domain.TaskCancelled
+			t.Version++
+			t.UpdatedAt = now
+		}
+	}
 }
 
 func (s *Store) ListPatients(ctx context.Context, f domain.PatientFilter) ([]domain.Patient, int, error) {
@@ -229,19 +250,7 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*domain.Plan, error) {
 		return nil, errs.NotFound("plan %d not found", id)
 	}
 	cp := *p
-	if p.Tags != nil {
-		cp.Tags = cloneStrs(p.Tags)
-	} else {
-		set := map[string]bool{}
-		for _, t := range s.tasks {
-			if t.PlanID == id {
-				for n := range s.tTags[t.ID] {
-					set[n] = true
-				}
-			}
-		}
-		cp.Tags = sortedKeys(set)
-	}
+	cp.Tags = cloneStrs(p.Tags)
 	return &cp, nil
 }
 
@@ -288,11 +297,11 @@ func (s *Store) PreviewPlanChange(ctx context.Context, planID int64, proposed *d
 	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
 		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
 	}
+	if n := domain.CountGeneratedTasks(proposed); n > domain.MaxGeneratedTasks {
+		return nil, errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+	}
 	cp := *cur
 	cp.Tags = cloneStrs(cur.Tags)
-	if cp.Tags == nil {
-		cp.Tags = sortedKeys(s.planTaskTags(planID))
-	}
 	pp := *proposed
 	pp.ID = planID
 	pp.PatientID = cur.PatientID
@@ -310,11 +319,11 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
 		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
 	}
+	if n := domain.CountGeneratedTasks(proposed); n > domain.MaxGeneratedTasks {
+		return nil, errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+	}
 	old := *cur
 	old.Tags = cloneStrs(cur.Tags)
-	if old.Tags == nil {
-		old.Tags = sortedKeys(s.planTaskTags(planID))
-	}
 	pp := *proposed
 	pp.ID = planID
 	pp.PatientID = cur.PatientID
@@ -363,17 +372,6 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 	return result, nil
 }
 
-func (s *Store) planTaskTags(planID int64) map[string]bool {
-	out := map[string]bool{}
-	for _, t := range s.tasks {
-		if t.PlanID == planID {
-			for n := range s.tTags[t.ID] {
-				out[n] = true
-			}
-		}
-	}
-	return out
-}
 func planData(p *domain.Plan) domain.PlanChangeData {
 	return domain.PlanChangeData{Name: p.Name, IntervalDays: p.IntervalDays, StartDate: p.StartDate, EndDate: p.EndDate, OwnerID: p.OwnerID, Notes: p.Notes, Tags: append([]string(nil), p.Tags...)}
 }
@@ -405,7 +403,22 @@ func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op strin
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	s.cancelOpenTasksForPlan(id)
 	return nil
+}
+
+// cancelOpenTasksForPlan cancels all pending/overdue tasks belonging to a
+// plan so they stop ageing, cannot be completed, and are excluded from
+// stats totals after the plan is archived.
+func (s *Store) cancelOpenTasksForPlan(planID int64) {
+	now := s.now()
+	for _, t := range s.tasks {
+		if t.PlanID == planID && (t.Status == domain.TaskPending || t.Status == domain.TaskOverdue) {
+			t.Status = domain.TaskCancelled
+			t.Version++
+			t.UpdatedAt = now
+		}
+	}
 }
 
 func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Plan, int, error) {
@@ -429,7 +442,9 @@ func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Pl
 	st, en := pageBounds(total, f.Page, f.PerPage)
 	out := make([]domain.Plan, 0, en-st)
 	for _, p := range sel[st:en] {
-		out = append(out, *p)
+		cp := *p
+		cp.Tags = cloneStrs(p.Tags)
+		out = append(out, cp)
 	}
 	return out, total, nil
 }
@@ -498,6 +513,9 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 	if t.Status == domain.TaskCompleted {
 		return errs.Conflict("task already completed; duplicate submission rejected")
 	}
+	if t.Status == domain.TaskCancelled {
+		return errs.Validation("task %d is cancelled; cannot be completed", taskID)
+	}
 	if t.Version != version {
 		return errs.Conflict("task was modified by another user (version mismatch)")
 	}
@@ -532,6 +550,9 @@ func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, er
 func (s *Store) ListRecords(ctx context.Context, taskID int64) ([]domain.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.tasks[taskID]; !ok {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
 	var items []domain.Record
 	for _, r := range s.records {
 		if r.TaskID == taskID {

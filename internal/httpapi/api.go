@@ -73,15 +73,18 @@ func (h *Handler) ready(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"status": "ready"})
 }
 
+// patientReq uses pointers for patchable fields so that PATCH /api/patients/{id}
+// can distinguish "field omitted" (nil → keep current value) from "field
+// provided as empty" (non-nil pointer to zero value → clear the field).
 type patientReq struct {
-	Name      string   `json:"name"`
-	Phone     string   `json:"phone"`
-	Gender    string   `json:"gender"`
-	BirthDate string   `json:"birth_date"`
-	Notes     string   `json:"notes"`
-	Status    string   `json:"status"`
-	Tags      []string `json:"tags"`
-	Version   int      `json:"version"`
+	Name      *string   `json:"name"`
+	Phone     *string   `json:"phone"`
+	Gender    *string   `json:"gender"`
+	BirthDate *string   `json:"birth_date"`
+	Notes     *string   `json:"notes"`
+	Status    *string   `json:"status"`
+	Tags      *[]string `json:"tags"`
+	Version   int       `json:"version"`
 }
 
 func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
@@ -90,14 +93,15 @@ func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
+	bd, err := parseDate(ptrStr(req.BirthDate))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	p := &domain.Patient{
-		Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Tags: req.Tags, CreatedBy: operator(r), UpdatedBy: operator(r),
+		Name: ptrStr(req.Name), Phone: ptrStr(req.Phone), Gender: ptrStr(req.Gender),
+		BirthDate: ptrTime(bd), Notes: ptrStr(req.Notes), Tags: ptrSlice(req.Tags),
+		CreatedBy: operator(r), UpdatedBy: operator(r),
 	}
 	if err := h.svc.CreatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
@@ -131,15 +135,44 @@ func (h *Handler) updatePatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
+	// Load the current patient and apply only the fields actually present in
+	// the request body, yielding a true partial update.
+	cur, err := h.svc.Store().GetPatient(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	p := &domain.Patient{
-		ID: id, Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Status: req.Status, Tags: req.Tags, Version: req.Version,
-		UpdatedBy: operator(r),
+		ID: id, Name: cur.Name, Phone: cur.Phone, Gender: cur.Gender,
+		BirthDate: cur.BirthDate, Notes: cur.Notes, Status: cur.Status,
+		Tags: append([]string(nil), cur.Tags...), Version: req.Version,
+		CreatedAt: cur.CreatedAt, CreatedBy: cur.CreatedBy, UpdatedBy: operator(r),
+	}
+	if req.Name != nil {
+		p.Name = *req.Name
+	}
+	if req.Phone != nil {
+		p.Phone = *req.Phone
+	}
+	if req.Gender != nil {
+		p.Gender = *req.Gender
+	}
+	if req.BirthDate != nil {
+		bd, err := parseDate(*req.BirthDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		p.BirthDate = ptrTime(bd)
+	}
+	if req.Notes != nil {
+		p.Notes = *req.Notes
+	}
+	if req.Status != nil {
+		p.Status = *req.Status
+	}
+	if req.Tags != nil {
+		p.Tags = *req.Tags
 	}
 	if err := h.svc.UpdatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
@@ -256,7 +289,7 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	plan, err := buildPlan(&req)
+	plan, err := h.buildChangePlan(r.Context(), id, &req)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -387,8 +420,13 @@ func (h *Handler) listPlanChangeHistory(w http.ResponseWriter, r *http.Request) 
 func (h *Handler) listPlans(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
+	patientID, err := parseInt64Param(q.Get("patient_id"), "patient_id")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := domain.PlanFilter{
-		PatientID: int64(atoiDefault(q.Get("patient_id"), 0)),
+		PatientID: patientID,
 		OwnerID:   q.Get("owner_id"), Status: q.Get("status"),
 		Page: page, PerPage: perPage,
 	}
@@ -433,10 +471,23 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
-	from, _ := parseDate(q.Get("planned_from"))
-	to, _ := parseDate(q.Get("planned_to"))
+	planID, err := parseInt64Param(q.Get("plan_id"), "plan_id")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	from, err := parseDate(q.Get("planned_from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("planned_to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := domain.TaskFilter{
-		PlanID: int64(atoiDefault(q.Get("plan_id"), 0)), OwnerID: q.Get("owner_id"), Status: q.Get("status"),
+		PlanID: planID, OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
 		Tags: parseTags(q.Get("tags")), Page: page, PerPage: perPage,
 	}
@@ -523,6 +574,10 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	if from.IsZero() || to.IsZero() {
 		writeErr(w, errs.Invalid("from and to query parameters are required (YYYY-MM-DD)"))
+		return
+	}
+	if from.After(to) {
+		writeErr(w, errs.Validation("from date must not be later than to date"))
 		return
 	}
 	st, err := h.svc.Store().Stats(r.Context(), from, to)
@@ -625,6 +680,39 @@ func ptrTime(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
+}
+
+// ptrStr dereferences a *string, returning "" for nil. Used when building a
+// full domain object from an optional patientReq pointer field.
+func ptrStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// ptrSlice dereferences a *[]string, returning nil for nil. An explicit empty
+// slice ([]string{}) is preserved so callers can distinguish "clear tags"
+// from "omit tags".
+func ptrSlice(s *[]string) []string {
+	if s == nil {
+		return nil
+	}
+	return *s
+}
+
+// parseInt64Param parses a positive int64 query parameter. An empty
+// string yields 0 (no filter). Any parse error or negative value is rejected
+// so invalid parameters are not silently dropped.
+func parseInt64Param(s, name string) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, errs.Invalid("invalid %s %q", name, s)
+	}
+	return n, nil
 }
 
 func logMiddleware(next http.Handler) http.Handler {

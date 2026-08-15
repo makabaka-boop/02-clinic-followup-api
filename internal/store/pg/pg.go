@@ -91,6 +91,9 @@ func (s *Store) CreatePatient(ctx context.Context, p *domain.Patient) error {
 }
 
 func (s *Store) createPatient(ctx context.Context, q DBTX, p *domain.Patient) error {
+	if p.Status == "" {
+		p.Status = domain.StatusActive
+	}
 	err := q.QueryRowContext(ctx, `INSERT INTO patients
 (name,phone,gender,birth_date,notes,status,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 RETURNING id,version,created_at,updated_at`,
@@ -125,28 +128,49 @@ created_at,updated_at,created_by,updated_by FROM patients WHERE id=$1`, id).Scan
 func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	return s.inTx(ctx, func(q DBTX) error {
 		err := q.QueryRowContext(ctx, `UPDATE patients SET name=$1,phone=$2,gender=$3,birth_date=$4,
-notes=$5,status=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9
-RETURNING version,updated_at`,
-			p.Name, p.Phone, p.Gender, p.BirthDate, p.Notes, p.Status, p.UpdatedBy, p.ID, p.Version,
-		).Scan(&p.Version, &p.UpdatedAt)
+notes=$5,status=CASE WHEN $6='' THEN status ELSE $6 END,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9 AND status=$10
+RETURNING status,version,updated_at`,
+			p.Name, p.Phone, p.Gender, p.BirthDate, p.Notes, p.Status, p.UpdatedBy, p.ID, p.Version, domain.StatusActive,
+		).Scan(&p.Status, &p.Version, &p.UpdatedAt)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return errs.Conflict("patient was modified by another user (version mismatch)")
+				return notFoundOrConflict(ctx, q, "patients", "id", p.ID, "patient")
 			}
 			return pgErr(err)
 		}
-		return setEntityTags(ctx, q, "patient", p.ID, p.Tags)
+		if err := setEntityTags(ctx, q, "patient", p.ID, p.Tags); err != nil {
+			return err
+		}
+		if p.Status == domain.StatusArchived {
+			_, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
+WHERE patient_id=$2 AND status IN ($3,$4)`,
+				domain.TaskCancelled, p.ID, domain.TaskPending, domain.TaskOverdue)
+			return pgErr(err)
+		}
+		return nil
 	})
 }
 
 func (s *Store) ArchivePatient(ctx context.Context, id int64, version int, op string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE patients SET status=$1,updated_by=$2,updated_at=now(),
+	return s.inTx(ctx, func(q DBTX) error {
+		res, err := q.ExecContext(ctx, `UPDATE patients SET status=$1,updated_by=$2,updated_at=now(),
 version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
-		domain.StatusArchived, op, id, version)
-	if err != nil {
-		return pgErr(err)
-	}
-	return checkRows(res, "patient")
+			domain.StatusArchived, op, id, version)
+		if err != nil {
+			return pgErr(err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return notFoundOrConflict(ctx, q, "patients", "id", id, "patient")
+		}
+		// Cancel all pending/overdue tasks so they stop ageing and are
+		// excluded from stats after the patient is archived.
+		if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
+WHERE patient_id=$2 AND status IN ($3,$4)`,
+			domain.TaskCancelled, id, domain.TaskPending, domain.TaskOverdue); err != nil {
+			return pgErr(err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) ListPatients(ctx context.Context, f domain.PatientFilter) ([]domain.Patient, int, error) {
@@ -186,6 +210,15 @@ ORDER BY p.id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 	if err != nil {
 		return nil, 0, err
 	}
+	// Hydrate tags for the current page, consistent with GetPatient and the
+	// mock store.
+	for k := range items {
+		tags, err := entityTags(ctx, s.db, "patient", items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		items[k].Tags = tags
+	}
 	return items, total, nil
 }
 
@@ -216,6 +249,11 @@ VALUES ($1,$2,$3,$4,$5) RETURNING id,version,created_at,updated_at`,
 				}
 			}
 		}
+		if len(plan.Tags) > 0 {
+			if err := setEntityTags(ctx, q, "plan", plan.ID, plan.Tags); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
@@ -229,7 +267,7 @@ status,notes,version,created_at,updated_at,created_by,updated_by FROM plans WHER
 	if err != nil {
 		return nil, pgErr(err)
 	}
-	tags, err := planTags(ctx, s.db, id)
+	tags, err := entityTags(ctx, s.db, "plan", id)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +284,7 @@ RETURNING version,updated_at`,
 	).Scan(&p.Version, &p.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return errs.Conflict("plan was modified, archived, or version mismatch")
+			return notFoundOrConflict(ctx, s.db, "plans", "id", p.ID, "plan")
 		}
 		return pgErr(err)
 	}
@@ -261,9 +299,14 @@ func (s *Store) PreviewPlanChange(ctx context.Context, planID int64, proposed *d
 	if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
 		return nil, errs.Conflict("plan was modified, archived, or version mismatch")
 	}
-	items, _, err := s.ListTasks(ctx, domain.TaskFilter{PlanID: planID, Page: 1, PerPage: domain.MaxGeneratedTasks})
+	items, _, err := s.ListTasks(ctx, domain.TaskFilter{PlanID: planID, Page: 1, PerPage: domain.MaxGeneratedTasks + 1})
 	if err != nil {
 		return nil, err
+	}
+	// Reject ranges that would generate an unbounded number of tasks before
+	// running the diff so previews cannot be abused for resource exhaustion.
+	if n := domain.CountGeneratedTasks(proposed); n > domain.MaxGeneratedTasks {
+		return nil, errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
 	}
 	pp := *proposed
 	pp.ID, pp.PatientID, pp.Status = planID, cur.PatientID, cur.Status
@@ -280,6 +323,9 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 		if cur.Version != proposed.Version || cur.Status == domain.StatusArchived {
 			return errs.Conflict("plan was modified, archived, or version mismatch")
 		}
+		if n := domain.CountGeneratedTasks(proposed); n > domain.MaxGeneratedTasks {
+			return errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+		}
 		tasks, err := loadPlanTasks(ctx, q, planID)
 		if err != nil {
 			return err
@@ -295,9 +341,12 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 		}
 		updated.Tags = append([]string(nil), pp.Tags...)
 		*proposed = updated
+		if err := setEntityTags(ctx, q, "plan", planID, pp.Tags); err != nil {
+			return err
+		}
 		result = &domain.PlanChangeResult{Plan: &updated, Stats: preview.Stats, RescheduleStats: preview.Stats}
 		for _, c := range preview.ToCancel {
-			if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=$2,version=version+1 WHERE id=$3 AND status<>$4`, domain.TaskCancelled, now, c.TaskID, domain.TaskCompleted); err != nil {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=$2,version=version+1 WHERE id=$3 AND status NOT IN ($4,$5)`, domain.TaskCancelled, now, c.TaskID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
 				return pgErr(err)
 			}
 			if err := setEntityTags(ctx, q, "task", c.TaskID, pp.Tags); err != nil {
@@ -311,7 +360,7 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 			}
 		}
 		for _, c := range preview.ToAdjust {
-			if _, err := q.ExecContext(ctx, `UPDATE tasks SET planned_date=$1,owner_id=$2,updated_at=$3,version=version+1 WHERE id=$4 AND status<>$5`, c.PlannedDate, pp.OwnerID, now, c.TaskID, domain.TaskCompleted); err != nil {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET planned_date=$1,owner_id=$2,updated_at=$3,version=version+1 WHERE id=$4 AND status NOT IN ($5,$6)`, c.PlannedDate, pp.OwnerID, now, c.TaskID, domain.TaskCompleted, domain.TaskCancelled); err != nil {
 				return pgErr(err)
 			}
 			if err := setEntityTags(ctx, q, "task", c.TaskID, pp.Tags); err != nil {
@@ -392,7 +441,7 @@ func loadPlan(ctx context.Context, q DBTX, id int64, lock bool) (*domain.Plan, e
 	if err != nil {
 		return nil, pgErr(err)
 	}
-	tags, err := planTags(ctx, q, id)
+	tags, err := entityTags(ctx, q, "plan", id)
 	if err != nil {
 		return nil, err
 	}
@@ -404,21 +453,29 @@ func loadPlanTasks(ctx context.Context, q DBTX, planID int64) ([]domain.Task, er
 	if err != nil {
 		return nil, pgErr(err)
 	}
-	defer rows.Close()
 	var out []domain.Task
 	for rows.Next() {
 		var t domain.Task
 		if err := rows.Scan(&t.ID, &t.PlanID, &t.PatientID, &t.OwnerID, &t.PlannedDate, &t.Status, &t.CompletedAt, &t.RecordID, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			rows.Close()
 			return nil, pgErr(err)
 		}
-		tags, err := entityTags(ctx, q, "task", t.ID)
+		out = append(out, t)
+	}
+	rows.Close()
+	if err := pgErr(rows.Err()); err != nil {
+		return nil, err
+	}
+	// Hydrate tags after closing the rows cursor to avoid "conn busy" errors
+	// when running nested queries on the same transaction connection.
+	for i := range out {
+		tags, err := entityTags(ctx, q, "task", out[i].ID)
 		if err != nil {
 			return nil, err
 		}
-		t.Tags = tags
-		out = append(out, t)
+		out[i].Tags = tags
 	}
-	return out, pgErr(rows.Err())
+	return out, nil
 }
 func findTask(tasks []domain.Task, id int64) (*domain.Task, bool) {
 	for i := range tasks {
@@ -430,13 +487,25 @@ func findTask(tasks []domain.Task, id int64) (*domain.Task, bool) {
 }
 
 func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),
+	return s.inTx(ctx, func(q DBTX) error {
+		res, err := q.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),
 version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
-		domain.StatusArchived, op, id, version)
-	if err != nil {
-		return pgErr(err)
-	}
-	return checkRows(res, "plan")
+			domain.StatusArchived, op, id, version)
+		if err != nil {
+			return pgErr(err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return notFoundOrConflict(ctx, q, "plans", "id", id, "plan")
+		}
+		// Cancel all pending/overdue tasks so they stop ageing and are
+		// excluded from stats after the plan is archived.
+		if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
+WHERE plan_id=$2 AND status IN ($3,$4)`,
+			domain.TaskCancelled, id, domain.TaskPending, domain.TaskOverdue); err != nil {
+			return pgErr(err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Plan, int, error) {
@@ -480,7 +549,19 @@ ORDER BY id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 		}
 		items = append(items, p)
 	}
-	return items, total, pgErr(rows.Err())
+	if err := pgErr(rows.Err()); err != nil {
+		return nil, 0, err
+	}
+	// Hydrate tags for the current page, consistent with GetPlan and the
+	// mock store.
+	for k := range items {
+		tags, err := entityTags(ctx, s.db, "plan", items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		items[k].Tags = tags
+	}
+	return items, total, nil
 }
 
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
@@ -536,9 +617,11 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 			args = append(args, f.Tags[k])
 			i++
 		}
+		// Match tasks that have ALL requested tags (AND semantics), consistent
+		// with the mock store's allTags behaviour.
 		where = append(where, fmt.Sprintf(
-			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s))",
-			strings.Join(ph, ",")))
+			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s) GROUP BY tt.task_id HAVING COUNT(DISTINCT g.name)=%d)",
+			strings.Join(ph, ","), len(f.Tags)))
 	}
 	whereSQL := strings.Join(where, " AND ")
 	var total int
@@ -586,6 +669,9 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 		if status == domain.TaskCompleted {
 			return errs.Conflict("task already completed; duplicate submission rejected")
 		}
+		if status == domain.TaskCancelled {
+			return errs.Validation("task %d is cancelled; cannot be completed", taskID)
+		}
 		err = q.QueryRowContext(ctx, `INSERT INTO records (task_id,result,contact_method,next_suggestion,created_by)
 VALUES ($1,$2,$3,$4,$5) RETURNING id,created_at`,
 			taskID, rec.Result, rec.ContactMethod, rec.NextSuggestion, rec.CreatedBy,
@@ -615,6 +701,13 @@ WHERE status=$2 AND planned_date<$3`,
 }
 
 func (s *Store) ListRecords(ctx context.Context, taskID int64) ([]domain.Record, error) {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1)`, taskID).Scan(&exists); err != nil {
+		return nil, pgErr(err)
+	}
+	if !exists {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,result,contact_method,next_suggestion,
 created_at,created_by FROM records WHERE task_id=$1 ORDER BY id DESC`, taskID)
 	if err != nil {
@@ -730,11 +823,6 @@ func entityTags(ctx context.Context, q DBTX, kind string, id int64) ([]string, e
 	return queryNames(ctx, q, fmt.Sprintf(`SELECT g.name FROM %s x JOIN tags g ON g.id=x.tag_id WHERE x.%s=$1 ORDER BY g.name`, table, col), id)
 }
 
-func planTags(ctx context.Context, q DBTX, planID int64) ([]string, error) {
-	return queryNames(ctx, q, `SELECT DISTINCT g.name FROM task_tags tt JOIN tags g ON g.id=tt.tag_id
-JOIN tasks t ON t.id=tt.task_id WHERE t.plan_id=$1 ORDER BY g.name`, planID)
-}
-
 func queryNames(ctx context.Context, q DBTX, query string, args ...any) ([]string, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -770,6 +858,20 @@ func checkRows(res sql.Result, name string) error {
 		return errs.Conflict("%s was modified by another user (version mismatch)", name)
 	}
 	return nil
+}
+
+// notFoundOrConflict distinguishes a missing row (404) from a version/status
+// mismatch (409) after an UPDATE affected zero rows.
+func notFoundOrConflict(ctx context.Context, q DBTX, table, col string, id int64, name string) error {
+	var exists bool
+	err := q.QueryRowContext(ctx, fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM %s WHERE %s=$1)", table, col), id).Scan(&exists)
+	if err != nil {
+		return pgErr(err)
+	}
+	if !exists {
+		return errs.NotFound("%s %d not found", name, id)
+	}
+	return errs.Conflict("%s was modified, archived, or version mismatch", name)
 }
 
 func itoa(n int) string        { return fmt.Sprintf("%d", n) }

@@ -266,9 +266,32 @@ type Store interface {
 	Migrate(ctx context.Context, schema string) error
 }
 
+// CountGeneratedTasks returns the number of follow-up dates a plan would
+// produce without allocating a slice. Used by validation to enforce
+// MaxGeneratedTasks on both initial creation and plan changes.
+func CountGeneratedTasks(p *Plan) int {
+	var count int
+	d, end := dateOnly(p.StartDate), dateOnly(p.EndDate)
+	for !d.After(end) {
+		count++
+		if count > MaxGeneratedTasks {
+			return count
+		}
+		next := d.AddDate(0, 0, p.IntervalDays)
+		if !next.After(d) {
+			break
+		}
+		d = next
+	}
+	return count
+}
+
 // BuildPlanChangePreview computes the deterministic future-task diff used by
 // both persistence implementations. Completed tasks are deliberately ignored
-// so their dates and execution records remain immutable.
+// so their dates and execution records remain immutable. Cancelled tasks are
+// also excluded entirely — they neither reserve a generated date slot nor
+// participate in matching, so restoring the original date range after a
+// shrink/re-expand cycle can regenerate pending tasks.
 func BuildPlanChangePreview(current, proposed *Plan, tasks []Task, today time.Time) *PlanChangePreview {
 	p := &PlanChangePreview{PlanID: current.ID, Current: current, Proposed: proposed}
 	start, end := dateOnly(proposed.StartDate), dateOnly(proposed.EndDate)
@@ -296,6 +319,11 @@ func BuildPlanChangePreview(current, proposed *Plan, tasks []Task, today time.Ti
 					break
 				}
 			}
+			continue
+		}
+		if tasks[i].Status == TaskCancelled {
+			// Cancelled tasks are ignored: they don't reserve a date slot,
+			// don't participate in matching, and can't be re-cancelled.
 			continue
 		}
 		key := dateOnly(tasks[i].PlannedDate).Format("2006-01-02")
@@ -326,7 +354,7 @@ func BuildPlanChangePreview(current, proposed *Plan, tasks []Task, today time.Ti
 	}
 	var remainingTasks []int
 	for i := range tasks {
-		if usedTask[i] || tasks[i].Status == TaskCompleted {
+		if usedTask[i] || tasks[i].Status == TaskCompleted || tasks[i].Status == TaskCancelled {
 			continue
 		}
 		if dateOnly(tasks[i].PlannedDate).Before(start) || dateOnly(tasks[i].PlannedDate).After(end) {
