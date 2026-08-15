@@ -357,6 +357,9 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s))",
 			strings.Join(ph, ",")))
 	}
+	if f.HasOpenAlert {
+		where = append(where, "t.id IN (SELECT a.task_id FROM alerts a WHERE a.status IN ('pending','acknowledged'))")
+	}
 	whereSQL := strings.Join(where, " AND ")
 	var total int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks t WHERE "+whereSQL, args...).Scan(&total); err != nil {
@@ -393,10 +396,11 @@ ORDER BY t.planned_date ASC,t.id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), arg
 	return items, total, nil
 }
 
-func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record, metrics []domain.MetricValue, alerts []domain.Alert) error {
 	return s.inTx(ctx, func(q DBTX) error {
+		var patientID int64
 		var status string
-		err := q.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&status)
+		err := q.QueryRowContext(ctx, `SELECT patient_id,status FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&patientID, &status)
 		if err != nil {
 			return pgErr(err)
 		}
@@ -410,13 +414,44 @@ VALUES ($1,$2,$3,$4,$5) RETURNING id,created_at`,
 		if err != nil {
 			return pgErr(err)
 		}
+		for k := range metrics {
+			mv := metrics[k]
+			if _, err := q.ExecContext(ctx, `INSERT INTO task_metrics (task_id,record_id,patient_id,metric,value)
+VALUES ($1,$2,$3,$4,$5)`, taskID, rec.ID, patientID, mv.Metric, mv.Value); err != nil {
+				return pgErr(err)
+			}
+		}
 		res, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,completed_at=now(),record_id=$2,updated_at=now(),
 version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
 			domain.TaskCompleted, rec.ID, taskID, version)
 		if err != nil {
 			return pgErr(err)
 		}
-		return checkRows(res, "task")
+		if err := checkRows(res, "task"); err != nil {
+			return err
+		}
+		for k := range alerts {
+			a := &alerts[k]
+			a.PatientID = patientID
+			a.TaskID = taskID
+			a.RecordID = &rec.ID
+			a.Status = domain.AlertPending
+			a.CreatedBy = rec.CreatedBy
+			err := q.QueryRowContext(ctx, `INSERT INTO alerts
+(patient_id,task_id,record_id,metric,rule_id,value,level,status,message,created_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,version,created_at,updated_at`,
+				a.PatientID, a.TaskID, rec.ID, a.Metric, a.RuleID, a.Value, a.Level, a.Status, a.Message, a.CreatedBy,
+			).Scan(&a.ID, &a.Version, &a.CreatedAt, &a.UpdatedAt)
+			if err != nil {
+				return pgErr(err)
+			}
+			if _, err := q.ExecContext(ctx, `INSERT INTO alert_logs
+(alert_id,action,from_status,to_status,from_level,to_level,operator,note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+				a.ID, domain.AlertActionCreated, "", domain.AlertPending, "", a.Level, a.CreatedBy, ""); err != nil {
+				return pgErr(err)
+			}
+		}
+		return nil
 	})
 }
 
@@ -600,4 +635,335 @@ func normalizePaging(page, perPage int) (int, int) {
 		perPage = domain.MaxPerPage
 	}
 	return page, perPage
+}
+
+// --- metric rules -------------------------------------------------------
+
+func (s *Store) CreateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	err := s.db.QueryRowContext(ctx, `INSERT INTO metric_rules
+(metric,name,unit,low_threshold,medium_threshold,high_threshold,enabled,created_by,updated_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+RETURNING id,version,created_at,updated_at`,
+		r.Metric, r.Name, r.Unit, r.LowThreshold, r.MediumThreshold, r.HighThreshold, r.Enabled, r.CreatedBy, r.UpdatedBy,
+	).Scan(&r.ID, &r.Version, &r.CreatedAt, &r.UpdatedAt)
+	return pgErr(err)
+}
+
+func (s *Store) GetMetricRule(ctx context.Context, id int64) (*domain.MetricRule, error) {
+	r := &domain.MetricRule{}
+	err := s.db.QueryRowContext(ctx, `SELECT id,metric,name,unit,low_threshold,medium_threshold,high_threshold,
+enabled,version,created_at,updated_at,created_by,updated_by FROM metric_rules WHERE id=$1`, id).Scan(
+		&r.ID, &r.Metric, &r.Name, &r.Unit, &r.LowThreshold, &r.MediumThreshold, &r.HighThreshold,
+		&r.Enabled, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.CreatedBy, &r.UpdatedBy)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	return r, nil
+}
+
+func (s *Store) UpdateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	err := s.db.QueryRowContext(ctx, `UPDATE metric_rules SET metric=$1,name=$2,unit=$3,low_threshold=$4,
+medium_threshold=$5,high_threshold=$6,enabled=$7,updated_by=$8,updated_at=now(),version=version+1
+WHERE id=$9 AND version=$10 RETURNING version,updated_at`,
+		r.Metric, r.Name, r.Unit, r.LowThreshold, r.MediumThreshold, r.HighThreshold, r.Enabled,
+		r.UpdatedBy, r.ID, r.Version,
+	).Scan(&r.Version, &r.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errs.Conflict("metric rule was modified by another user (version mismatch)")
+		}
+		return pgErr(err)
+	}
+	return nil
+}
+
+func (s *Store) ListMetricRules(ctx context.Context, f domain.MetricRuleFilter) ([]domain.MetricRule, int, error) {
+	f.Page, f.PerPage = normalizePaging(f.Page, f.PerPage)
+	where, args := []string{"1=1"}, []any{}
+	i := 1
+	if f.Metric != "" {
+		where = append(where, fmt.Sprintf("metric=$%d", i))
+		args = append(args, f.Metric)
+		i++
+	}
+	if f.Enabled == "true" || f.Enabled == "false" {
+		where = append(where, fmt.Sprintf("enabled=$%d", i))
+		args = append(args, f.Enabled == "true")
+		i++
+	}
+	whereSQL := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM metric_rules WHERE "+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, pgErr(err)
+	}
+	args = append(args, f.PerPage, (f.Page-1)*f.PerPage)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,metric,name,unit,low_threshold,medium_threshold,high_threshold,
+enabled,version,created_at,updated_at,created_by,updated_by FROM metric_rules WHERE `+whereSQL+`
+ORDER BY id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
+	if err != nil {
+		return nil, 0, pgErr(err)
+	}
+	defer rows.Close()
+	var items []domain.MetricRule
+	for rows.Next() {
+		var r domain.MetricRule
+		if err := rows.Scan(&r.ID, &r.Metric, &r.Name, &r.Unit, &r.LowThreshold, &r.MediumThreshold, &r.HighThreshold,
+			&r.Enabled, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.CreatedBy, &r.UpdatedBy); err != nil {
+			return nil, 0, pgErr(err)
+		}
+		items = append(items, r)
+	}
+	return items, total, pgErr(rows.Err())
+}
+
+func (s *Store) ListEnabledMetricRules(ctx context.Context) ([]domain.MetricRule, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,metric,name,unit,low_threshold,medium_threshold,high_threshold,
+enabled,version,created_at,updated_at,created_by,updated_by FROM metric_rules WHERE enabled=true ORDER BY id ASC`)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var items []domain.MetricRule
+	for rows.Next() {
+		var r domain.MetricRule
+		if err := rows.Scan(&r.ID, &r.Metric, &r.Name, &r.Unit, &r.LowThreshold, &r.MediumThreshold, &r.HighThreshold,
+			&r.Enabled, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.CreatedBy, &r.UpdatedBy); err != nil {
+			return nil, pgErr(err)
+		}
+		items = append(items, r)
+	}
+	return items, pgErr(rows.Err())
+}
+
+// --- alerts & risk ------------------------------------------------------
+
+func (s *Store) ListAlerts(ctx context.Context, f domain.AlertFilter) ([]domain.Alert, int, error) {
+	f.Page, f.PerPage = normalizePaging(f.Page, f.PerPage)
+	where, args := []string{"1=1"}, []any{}
+	i := 1
+	if f.PatientID != 0 {
+		where = append(where, fmt.Sprintf("a.patient_id=$%d", i))
+		args = append(args, f.PatientID)
+		i++
+	}
+	if f.TaskID != 0 {
+		where = append(where, fmt.Sprintf("a.task_id=$%d", i))
+		args = append(args, f.TaskID)
+		i++
+	}
+	if f.Level != "" {
+		where = append(where, fmt.Sprintf("a.level=$%d", i))
+		args = append(args, f.Level)
+		i++
+	}
+	if f.Status != "" {
+		where = append(where, fmt.Sprintf("a.status=$%d", i))
+		args = append(args, f.Status)
+		i++
+	}
+	if !f.From.IsZero() {
+		where = append(where, fmt.Sprintf("a.created_at>=$%d", i))
+		args = append(args, f.From)
+		i++
+	}
+	if !f.To.IsZero() {
+		where = append(where, fmt.Sprintf("a.created_at<=$%d", i))
+		args = append(args, f.To)
+		i++
+	}
+	whereSQL := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM alerts a WHERE "+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, pgErr(err)
+	}
+	args = append(args, f.PerPage, (f.Page-1)*f.PerPage)
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.patient_id,a.task_id,a.record_id,a.metric,a.rule_id,a.value,
+a.level,a.status,a.message,a.version,a.created_at,a.updated_at,a.acknowledged_at,a.resolved_at,a.created_by
+FROM alerts a WHERE `+whereSQL+` ORDER BY a.id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
+	if err != nil {
+		return nil, 0, pgErr(err)
+	}
+	defer rows.Close()
+	var items []domain.Alert
+	for rows.Next() {
+		var a domain.Alert
+		if err := rows.Scan(&a.ID, &a.PatientID, &a.TaskID, &a.RecordID, &a.Metric, &a.RuleID, &a.Value,
+			&a.Level, &a.Status, &a.Message, &a.Version, &a.CreatedAt, &a.UpdatedAt, &a.AcknowledgedAt, &a.ResolvedAt, &a.CreatedBy); err != nil {
+			return nil, 0, pgErr(err)
+		}
+		items = append(items, a)
+	}
+	return items, total, pgErr(rows.Err())
+}
+
+func (s *Store) GetAlert(ctx context.Context, id int64) (*domain.Alert, error) {
+	a := &domain.Alert{}
+	err := s.db.QueryRowContext(ctx, `SELECT id,patient_id,task_id,record_id,metric,rule_id,value,level,status,message,
+version,created_at,updated_at,acknowledged_at,resolved_at,created_by FROM alerts WHERE id=$1`, id).Scan(
+		&a.ID, &a.PatientID, &a.TaskID, &a.RecordID, &a.Metric, &a.RuleID, &a.Value, &a.Level, &a.Status, &a.Message,
+		&a.Version, &a.CreatedAt, &a.UpdatedAt, &a.AcknowledgedAt, &a.ResolvedAt, &a.CreatedBy)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	return a, nil
+}
+
+// transitionAlert performs a pending->acknowledged or acknowledged->resolved
+// transition inside a transaction, enforcing the state machine and an
+// optimistic version check, then appends an audit log entry.
+func (s *Store) transitionAlert(ctx context.Context, id int64, version int, op, note, wantStatus, toStatus, action string) error {
+	return s.inTx(ctx, func(q DBTX) error {
+		var prevStatus, prevLevel string
+		err := q.QueryRowContext(ctx, `SELECT status,level FROM alerts WHERE id=$1 FOR UPDATE`, id).Scan(&prevStatus, &prevLevel)
+		if err != nil {
+			return pgErr(err)
+		}
+		if prevStatus != wantStatus {
+			return errs.Conflict("alert %d is %s; cannot %s (expected %s)", id, prevStatus, action, wantStatus)
+		}
+		var tsExpr string
+		switch toStatus {
+		case domain.AlertAcknowledged:
+			tsExpr = "acknowledged_at=now()"
+		case domain.AlertResolved:
+			tsExpr = "resolved_at=now()"
+		}
+		res, err := q.ExecContext(ctx, `UPDATE alerts SET status=$1,`+tsExpr+`,version=version+1,updated_at=now()
+WHERE id=$2 AND version=$3 AND status=$4`,
+			toStatus, id, version, wantStatus)
+		if err != nil {
+			return pgErr(err)
+		}
+		if err := checkRows(res, "alert"); err != nil {
+			return err
+		}
+		// Audit log. The prior level is captured into prevLevel for the
+		// to_level field; from_level is left unset on status operations.
+		var fromLevel string
+		if _, err := q.ExecContext(ctx, `INSERT INTO alert_logs
+(alert_id,action,from_status,to_status,from_level,to_level,operator,note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			id, action, prevStatus, toStatus, fromLevel, prevLevel, op, note); err != nil {
+			return pgErr(err)
+		}
+		return nil
+	})
+}
+
+func (s *Store) AcknowledgeAlert(ctx context.Context, id int64, version int, op, note string) error {
+	return s.transitionAlert(ctx, id, version, op, note, domain.AlertPending, domain.AlertAcknowledged, domain.AlertActionAcknowledged)
+}
+
+func (s *Store) ResolveAlert(ctx context.Context, id int64, version int, op, note string) error {
+	return s.transitionAlert(ctx, id, version, op, note, domain.AlertAcknowledged, domain.AlertResolved, domain.AlertActionResolved)
+}
+
+func (s *Store) ListAlertLogs(ctx context.Context, alertID int64) ([]domain.AlertLog, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,alert_id,action,from_status,to_status,from_level,to_level,operator,note,created_at
+FROM alert_logs WHERE alert_id=$1 ORDER BY id ASC`, alertID)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	var items []domain.AlertLog
+	for rows.Next() {
+		var l domain.AlertLog
+		if err := rows.Scan(&l.ID, &l.AlertID, &l.Action, &l.FromStatus, &l.ToStatus, &l.FromLevel, &l.ToLevel, &l.Operator, &l.Note, &l.CreatedAt); err != nil {
+			return nil, pgErr(err)
+		}
+		items = append(items, l)
+	}
+	return items, pgErr(rows.Err())
+}
+
+func (s *Store) RiskStats(ctx context.Context, f domain.RiskStatsFilter) (*domain.RiskStats, error) {
+	where, args := []string{"1=1"}, []any{}
+	i := 1
+	if f.PatientID != 0 {
+		where = append(where, fmt.Sprintf("patient_id=$%d", i))
+		args = append(args, f.PatientID)
+		i++
+	}
+	if !f.From.IsZero() {
+		where = append(where, fmt.Sprintf("created_at>=$%d", i))
+		args = append(args, f.From)
+		i++
+	}
+	if !f.To.IsZero() {
+		where = append(where, fmt.Sprintf("created_at<=$%d", i))
+		args = append(args, f.To)
+		i++
+	}
+	whereSQL := strings.Join(where, " AND ")
+	st := &domain.RiskStats{PatientID: f.PatientID, From: f.From, To: f.To}
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+COUNT(*) FILTER (WHERE status='pending'),
+COUNT(*) FILTER (WHERE status='acknowledged'),
+COUNT(*) FILTER (WHERE status='resolved')
+FROM alerts WHERE `+whereSQL,
+		args...,
+	).Scan(&st.Total, &st.Pending, &st.Acknowledged, &st.Resolved)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	// Unprocessed should count pending + acknowledged (alerts not yet
+	// resolved); resolved alerts are also folded in here.
+	st.Unprocessed = st.Pending + st.Acknowledged + st.Resolved
+
+	rows, err := s.db.QueryContext(ctx, `SELECT level,COUNT(*) FROM alerts WHERE `+
+		whereSQL+` GROUP BY level ORDER BY level ASC`, args...)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var lc domain.LevelCount
+		if err := rows.Scan(&lc.Level, &lc.Count); err != nil {
+			return nil, pgErr(err)
+		}
+		st.ByLevel = append(st.ByLevel, lc)
+	}
+	return st, pgErr(rows.Err())
+}
+
+func (s *Store) PatientRiskSummary(ctx context.Context, patientID int64) (*domain.RiskSummary, error) {
+	rs := &domain.RiskSummary{PatientID: patientID}
+	rows, err := s.db.QueryContext(ctx, `SELECT level,COUNT(*) FROM alerts
+WHERE patient_id=$1 AND status IN ('pending','acknowledged') GROUP BY level`, patientID)
+	if err != nil {
+		return nil, pgErr(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var level string
+		var n int
+		if err := rows.Scan(&level, &n); err != nil {
+			return nil, pgErr(err)
+		}
+		rs.OpenCount += n
+		switch level {
+		case domain.AlertHigh:
+			rs.HighOpenCount = n
+		case domain.AlertMedium:
+			rs.MediumOpenCount = n
+		case domain.AlertLow:
+			rs.LowOpenCount = n
+		}
+	}
+	if err := pgErr(rows.Err()); err != nil {
+		return nil, err
+	}
+	rs.HighestOpenLevel = highestLevel(rs.HighOpenCount, rs.MediumOpenCount, rs.LowOpenCount)
+	return rs, nil
+}
+
+func highestLevel(high, medium, low int) string {
+	switch {
+	case high > 0:
+		return domain.AlertHigh
+	case medium > 0:
+		return domain.AlertMedium
+	case low > 0:
+		return domain.AlertLow
+	}
+	return ""
 }

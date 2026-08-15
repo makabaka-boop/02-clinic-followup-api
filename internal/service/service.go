@@ -6,6 +6,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -15,6 +17,8 @@ import (
 )
 
 var phoneRE = regexp.MustCompile(`^\+?\d{6,15}$`)
+
+var metricRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 type Service struct {
 	store domain.Store
@@ -140,7 +144,7 @@ func GenerateTasks(plan *domain.Plan) []domain.Task {
 	return tasks
 }
 
-func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record, metrics []domain.MetricValue) error {
 	rec.Result = strings.TrimSpace(rec.Result)
 	rec.ContactMethod = strings.TrimSpace(rec.ContactMethod)
 	rec.NextSuggestion = strings.TrimSpace(rec.NextSuggestion)
@@ -153,8 +157,160 @@ func (s *Service) CompleteTask(ctx context.Context, taskID int64, version int, r
 	if rec.ContactMethod == "" {
 		return errs.Validation("contact_method is required")
 	}
+	if err := validateMetrics(metrics); err != nil {
+		return err
+	}
+	alerts, err := s.evaluateMetrics(ctx, metrics)
+	if err != nil {
+		return err
+	}
 	rec.TaskID = taskID
-	return s.store.CompleteTask(ctx, taskID, version, rec)
+	return s.store.CompleteTask(ctx, taskID, version, rec, metrics, alerts)
+}
+
+func validateMetrics(metrics []domain.MetricValue) error {
+	if len(metrics) > domain.MaxMetricsPerTask {
+		return errs.Validation("at most %d metrics may be submitted per task", domain.MaxMetricsPerTask)
+	}
+	seen := map[string]bool{}
+	for i := range metrics {
+		metrics[i].Metric = strings.TrimSpace(metrics[i].Metric)
+		m := metrics[i].Metric
+		if m == "" {
+			return errs.Validation("metric name is required")
+		}
+		if !metricRE.MatchString(m) {
+			return errs.Validation("metric %q must be lowercase letters, digits or underscores (max %d chars)", m, domain.MaxMetricNameLen)
+		}
+		if seen[m] {
+			return errs.Validation("duplicate metric %q", m)
+		}
+		seen[m] = true
+		if math.IsNaN(metrics[i].Value) || math.IsInf(metrics[i].Value, 0) {
+			return errs.Validation("metric %q value must be a finite number", m)
+		}
+	}
+	return nil
+}
+
+// evaluateMetrics loads the enabled metric rules and produces an alert for
+// every submitted value that breaches a rule's thresholds.
+func (s *Service) evaluateMetrics(ctx context.Context, metrics []domain.MetricValue) ([]domain.Alert, error) {
+	if len(metrics) == 0 {
+		return nil, nil
+	}
+	rules, err := s.store.ListEnabledMetricRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byMetric := make(map[string]*domain.MetricRule, len(rules))
+	for i := range rules {
+		byMetric[rules[i].Metric] = &rules[i]
+	}
+	var alerts []domain.Alert
+	for i := range metrics {
+		mv := metrics[i]
+		rule := byMetric[mv.Metric]
+		if rule == nil {
+			continue
+		}
+		level, msg := evaluateRule(rule, mv.Value)
+		if level == "" {
+			continue
+		}
+		alerts = append(alerts, domain.Alert{
+			Metric: rule.Metric, RuleID: rule.ID, Value: mv.Value,
+			Level: level, Message: msg,
+		})
+	}
+	return alerts, nil
+}
+
+// evaluateRule maps a value to an alert level (low/medium/high) against the
+// rule's thresholds. A value strictly greater than a threshold triggers the
+// corresponding severity; an empty level means no alert.
+func evaluateRule(rule *domain.MetricRule, value float64) (string, string) {
+	level := ""
+	threshold := 0.0
+	if rule.HighThreshold != nil && value > *rule.HighThreshold {
+		level, threshold = domain.AlertHigh, *rule.HighThreshold
+	} else if rule.MediumThreshold != nil && value > *rule.MediumThreshold {
+		level, threshold = domain.AlertMedium, *rule.MediumThreshold
+	} else if rule.LowThreshold != nil && value > *rule.LowThreshold {
+		level, threshold = domain.AlertLow, *rule.LowThreshold
+	}
+	if level == "" {
+		return "", ""
+	}
+	msg := fmt.Sprintf("%s=%.2f", rule.Metric, value)
+	if rule.Unit != "" {
+		msg += " " + rule.Unit
+	}
+	msg += fmt.Sprintf(" exceeds %s threshold %.2f", level, threshold)
+	if len(msg) > domain.MaxAlertMessageLen {
+		msg = msg[:domain.MaxAlertMessageLen]
+	}
+	return level, msg
+}
+
+func (s *Service) CreateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	if err := validateMetricRule(r); err != nil {
+		return err
+	}
+	return s.store.CreateMetricRule(ctx, r)
+}
+
+func (s *Service) UpdateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	if err := validateMetricRule(r); err != nil {
+		return err
+	}
+	return s.store.UpdateMetricRule(ctx, r)
+}
+
+func validateMetricRule(r *domain.MetricRule) error {
+	r.Metric = strings.TrimSpace(r.Metric)
+	r.Name = strings.TrimSpace(r.Name)
+	r.Unit = strings.TrimSpace(r.Unit)
+	if r.Metric == "" {
+		return errs.Validation("metric is required")
+	}
+	if !metricRE.MatchString(r.Metric) {
+		return errs.Validation("metric must be lowercase letters, digits or underscores (max %d chars)", domain.MaxMetricNameLen)
+	}
+	if r.Name == "" {
+		return errs.Validation("rule name is required")
+	}
+	if r.LowThreshold == nil && r.MediumThreshold == nil && r.HighThreshold == nil {
+		return errs.Validation("at least one threshold must be set")
+	}
+	if r.LowThreshold != nil && r.MediumThreshold != nil && *r.LowThreshold > *r.MediumThreshold {
+		return errs.Validation("low_threshold must not exceed medium_threshold")
+	}
+	if r.MediumThreshold != nil && r.HighThreshold != nil && *r.MediumThreshold > *r.HighThreshold {
+		return errs.Validation("medium_threshold must not exceed high_threshold")
+	}
+	if r.LowThreshold != nil && r.HighThreshold != nil && *r.LowThreshold > *r.HighThreshold {
+		return errs.Validation("low_threshold must not exceed high_threshold")
+	}
+	return nil
+}
+
+func (s *Service) AcknowledgeAlert(ctx context.Context, id int64, version int, op, note string) error {
+	note = strings.TrimSpace(note)
+	return s.store.AcknowledgeAlert(ctx, id, version, op, note)
+}
+
+func (s *Service) ResolveAlert(ctx context.Context, id int64, version int, op, note string) error {
+	note = strings.TrimSpace(note)
+	return s.store.ResolveAlert(ctx, id, version, op, note)
+}
+
+func (s *Service) RiskStats(ctx context.Context, f domain.RiskStatsFilter) (*domain.RiskStats, error) {
+	return s.store.RiskStats(ctx, f)
+}
+
+func (s *Service) PatientRiskSummary(ctx context.Context, patientID int64) (*domain.RiskSummary, error) {
+	return s.store.PatientRiskSummary(ctx, patientID)
 }
 
 func (s *Service) BatchMarkOverdue(ctx context.Context) (int, error) {

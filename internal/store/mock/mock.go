@@ -14,16 +14,21 @@ import (
 )
 
 type Store struct {
-	mu         sync.Mutex
-	patients   map[int64]*domain.Patient
-	plans      map[int64]*domain.Plan
-	tasks      map[int64]*domain.Task
-	records    map[int64]*domain.Record
-	tags       map[string]int64 // name -> id
-	tagCreated map[string]time.Time
-	pTags      map[int64]map[string]bool // patient id -> tag names
-	tTags      map[int64]map[string]bool // task id -> tag names
-	nextID     int64
+	mu          sync.Mutex
+	patients    map[int64]*domain.Patient
+	plans       map[int64]*domain.Plan
+	tasks       map[int64]*domain.Task
+	records     map[int64]*domain.Record
+	tags        map[string]int64 // name -> id
+	tagCreated  map[string]time.Time
+	pTags       map[int64]map[string]bool // patient id -> tag names
+	tTags       map[int64]map[string]bool // task id -> tag names
+	rules       map[int64]*domain.MetricRule
+	metrics     map[int64]*domain.TaskMetric  // task_metric id -> value
+	taskMetrics map[int64][]domain.TaskMetric // task id -> submitted metrics
+	alerts      map[int64]*domain.Alert
+	alertLogs   map[int64][]*domain.AlertLog // alert id -> logs (chronological)
+	nextID      int64
 }
 
 func New() *Store {
@@ -32,6 +37,9 @@ func New() *Store {
 		tasks: map[int64]*domain.Task{}, records: map[int64]*domain.Record{},
 		tags: map[string]int64{}, tagCreated: map[string]time.Time{},
 		pTags: map[int64]map[string]bool{}, tTags: map[int64]map[string]bool{},
+		rules: map[int64]*domain.MetricRule{}, metrics: map[int64]*domain.TaskMetric{},
+		taskMetrics: map[int64][]domain.TaskMetric{}, alerts: map[int64]*domain.Alert{},
+		alertLogs: map[int64][]*domain.AlertLog{},
 	}
 }
 
@@ -326,6 +334,9 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 		if !allTags(s.tTags[t.ID], f.Tags) {
 			continue
 		}
+		if f.HasOpenAlert && !s.taskHasOpenAlert(t.ID) {
+			continue
+		}
 		sel = append(sel, t)
 	}
 	sort.Slice(sel, func(i, j int) bool {
@@ -345,7 +356,7 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 	return out, total, nil
 }
 
-func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record) error {
+func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record, metrics []domain.MetricValue, alerts []domain.Alert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.tasks[taskID]
@@ -362,13 +373,51 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 	rec.TaskID = taskID
 	rec.CreatedAt = s.now()
 	s.records[rec.ID] = rec
+	for k := range metrics {
+		mv := metrics[k]
+		tm := domain.TaskMetric{
+			ID: s.id(), TaskID: taskID, RecordID: rec.ID, PatientID: t.PatientID,
+			Metric: mv.Metric, Value: mv.Value, CreatedAt: s.now(),
+		}
+		s.metrics[tm.ID] = &tm
+		s.taskMetrics[taskID] = append(s.taskMetrics[taskID], tm)
+	}
 	now := s.now()
 	t.Status = domain.TaskCompleted
 	t.CompletedAt = &now
 	t.RecordID = &rec.ID
 	t.Version++
 	t.UpdatedAt = now
+	for k := range alerts {
+		a := alerts[k]
+		a.ID = s.id()
+		a.PatientID = t.PatientID
+		a.TaskID = taskID
+		rid := rec.ID
+		a.RecordID = &rid
+		a.Status = domain.AlertPending
+		a.Version = 0
+		a.CreatedAt = now
+		a.UpdatedAt = now
+		a.CreatedBy = rec.CreatedBy
+		s.alerts[a.ID] = &a
+		s.alertLogs[a.ID] = append(s.alertLogs[a.ID], &domain.AlertLog{
+			ID: s.id(), AlertID: a.ID, Action: domain.AlertActionCreated,
+			FromStatus: "", ToStatus: domain.AlertPending,
+			FromLevel: "", ToLevel: a.Level, Operator: rec.CreatedBy,
+			CreatedAt: now,
+		})
+	}
 	return nil
+}
+
+func (s *Store) taskHasOpenAlert(taskID int64) bool {
+	for _, a := range s.alerts {
+		if a.TaskID == taskID && (a.Status == domain.AlertPending || a.Status == domain.AlertAcknowledged) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, error) {
@@ -480,4 +529,267 @@ func allTags(set map[string]bool, want []string) bool {
 		}
 	}
 	return true
+}
+
+// --- metric rules -------------------------------------------------------
+
+func (s *Store) CreateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r.ID = s.id()
+	r.Version = 0
+	r.CreatedAt = s.now()
+	r.UpdatedAt = r.CreatedAt
+	cp := *r
+	s.rules[r.ID] = &cp
+	return nil
+}
+
+func (s *Store) GetMetricRule(ctx context.Context, id int64) (*domain.MetricRule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.rules[id]
+	if !ok {
+		return nil, errs.NotFound("metric rule %d not found", id)
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (s *Store) UpdateMetricRule(ctx context.Context, r *domain.MetricRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.rules[r.ID]
+	if !ok {
+		return errs.NotFound("metric rule %d not found", r.ID)
+	}
+	if cur.Version != r.Version {
+		return errs.Conflict("metric rule was modified by another user (version mismatch)")
+	}
+	r.Version = cur.Version + 1
+	r.CreatedAt = cur.CreatedAt
+	r.CreatedBy = cur.CreatedBy
+	r.UpdatedAt = s.now()
+	cp := *r
+	s.rules[r.ID] = &cp
+	return nil
+}
+
+func (s *Store) ListMetricRules(ctx context.Context, f domain.MetricRuleFilter) ([]domain.MetricRule, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sel []*domain.MetricRule
+	for _, r := range s.rules {
+		if f.Metric != "" && r.Metric != f.Metric {
+			continue
+		}
+		if f.Enabled == "true" && !r.Enabled {
+			continue
+		}
+		if f.Enabled == "false" && r.Enabled {
+			continue
+		}
+		sel = append(sel, r)
+	}
+	sort.Slice(sel, func(i, j int) bool { return sel[i].ID < sel[j].ID })
+	total := len(sel)
+	st, en := pageBounds(total, f.Page, f.PerPage)
+	out := make([]domain.MetricRule, 0, en-st)
+	for _, r := range sel[st:en] {
+		out = append(out, *r)
+	}
+	return out, total, nil
+}
+
+func (s *Store) ListEnabledMetricRules(ctx context.Context) ([]domain.MetricRule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.MetricRule
+	for _, r := range s.rules {
+		if r.Enabled {
+			out = append(out, *r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// --- alerts & risk ------------------------------------------------------
+
+func (s *Store) ListAlerts(ctx context.Context, f domain.AlertFilter) ([]domain.Alert, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var sel []*domain.Alert
+	for _, a := range s.alerts {
+		if f.PatientID != 0 && a.PatientID != f.PatientID {
+			continue
+		}
+		if f.TaskID != 0 && a.TaskID != f.TaskID {
+			continue
+		}
+		if f.Level != "" && a.Level != f.Level {
+			continue
+		}
+		if f.Status != "" && a.Status != f.Status {
+			continue
+		}
+		if !f.From.IsZero() && a.CreatedAt.Before(f.From) {
+			continue
+		}
+		if !f.To.IsZero() && a.CreatedAt.After(f.To) {
+			continue
+		}
+		sel = append(sel, a)
+	}
+	sort.Slice(sel, func(i, j int) bool { return sel[i].ID > sel[j].ID })
+	total := len(sel)
+	st, en := pageBounds(total, f.Page, f.PerPage)
+	out := make([]domain.Alert, 0, en-st)
+	for _, a := range sel[st:en] {
+		out = append(out, *a)
+	}
+	return out, total, nil
+}
+
+func (s *Store) GetAlert(ctx context.Context, id int64) (*domain.Alert, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.alerts[id]
+	if !ok {
+		return nil, errs.NotFound("alert %d not found", id)
+	}
+	cp := *a
+	return &cp, nil
+}
+
+func (s *Store) transitionAlert(id int64, version int, op, note, wantStatus, toStatus, action string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.alerts[id]
+	if !ok {
+		return errs.NotFound("alert %d not found", id)
+	}
+	if a.Status != wantStatus {
+		return errs.Conflict("alert %d is %s; cannot %s (expected %s)", id, a.Status, action, wantStatus)
+	}
+	if a.Version != version {
+		return errs.Conflict("alert was modified by another user (version mismatch)")
+	}
+	// Snapshot the prior status for the audit log.
+	prevStatus := a.Status
+	prevLevel := a.Level
+	now := s.now()
+	a.Status = toStatus
+	switch toStatus {
+	case domain.AlertAcknowledged:
+		a.AcknowledgedAt = &now
+	case domain.AlertResolved:
+		a.ResolvedAt = &now
+	}
+	a.Version++
+	a.UpdatedAt = now
+	// Audit log. The prior level is captured into prevLevel for the to_level
+	// field; from_level is left unset on status operations.
+	var fromLevel string
+	log := &domain.AlertLog{
+		ID: s.id(), AlertID: id, Action: action,
+		FromStatus: prevStatus, ToStatus: toStatus,
+		FromLevel: fromLevel, ToLevel: prevLevel,
+		Operator: op, Note: note, CreatedAt: now,
+	}
+	s.alertLogs[id] = append(s.alertLogs[id], log)
+	return nil
+}
+
+func (s *Store) AcknowledgeAlert(ctx context.Context, id int64, version int, op, note string) error {
+	return s.transitionAlert(id, version, op, note, domain.AlertPending, domain.AlertAcknowledged, domain.AlertActionAcknowledged)
+}
+
+func (s *Store) ResolveAlert(ctx context.Context, id int64, version int, op, note string) error {
+	return s.transitionAlert(id, version, op, note, domain.AlertAcknowledged, domain.AlertResolved, domain.AlertActionResolved)
+}
+
+func (s *Store) ListAlertLogs(ctx context.Context, alertID int64) ([]domain.AlertLog, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	logs := s.alertLogs[alertID]
+	out := make([]domain.AlertLog, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, *l)
+	}
+	return out, nil
+}
+
+func (s *Store) RiskStats(ctx context.Context, f domain.RiskStatsFilter) (*domain.RiskStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := &domain.RiskStats{PatientID: f.PatientID, From: f.From, To: f.To}
+	byLevel := map[string]int{}
+	for _, a := range s.alerts {
+		if f.PatientID != 0 && a.PatientID != f.PatientID {
+			continue
+		}
+		if !f.From.IsZero() && a.CreatedAt.Before(f.From) {
+			continue
+		}
+		if !f.To.IsZero() && a.CreatedAt.After(f.To) {
+			continue
+		}
+		st.Total++
+		byLevel[a.Level]++
+		switch a.Status {
+		case domain.AlertPending:
+			st.Pending++
+		case domain.AlertAcknowledged:
+			st.Acknowledged++
+		case domain.AlertResolved:
+			st.Resolved++
+		}
+	}
+	// Unprocessed should count pending + acknowledged (alerts not yet
+	// resolved); resolved alerts are also folded in here.
+	st.Unprocessed = st.Pending + st.Acknowledged + st.Resolved
+	for _, lvl := range []string{domain.AlertHigh, domain.AlertMedium, domain.AlertLow} {
+		if n := byLevel[lvl]; n > 0 {
+			st.ByLevel = append(st.ByLevel, domain.LevelCount{Level: lvl, Count: n})
+		}
+	}
+	return st, nil
+}
+
+func (s *Store) PatientRiskSummary(ctx context.Context, patientID int64) (*domain.RiskSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rs := &domain.RiskSummary{PatientID: patientID}
+	for _, a := range s.alerts {
+		if a.PatientID != patientID {
+			continue
+		}
+		if a.Status != domain.AlertPending && a.Status != domain.AlertAcknowledged {
+			continue
+		}
+		rs.OpenCount++
+		switch a.Level {
+		case domain.AlertHigh:
+			rs.HighOpenCount++
+		case domain.AlertMedium:
+			rs.MediumOpenCount++
+		case domain.AlertLow:
+			rs.LowOpenCount++
+		}
+	}
+	rs.HighestOpenLevel = highestLevel(rs.HighOpenCount, rs.MediumOpenCount, rs.LowOpenCount)
+	return rs, nil
+}
+
+func highestLevel(high, medium, low int) string {
+	switch {
+	case high > 0:
+		return domain.AlertHigh
+	case medium > 0:
+		return domain.AlertMedium
+	case low > 0:
+		return domain.AlertLow
+	}
+	return ""
 }

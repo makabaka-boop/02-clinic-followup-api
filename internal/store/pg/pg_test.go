@@ -30,12 +30,16 @@ func testDB(t *testing.T) (*Store, func()) {
 	if err != nil {
 		t.Fatalf("read schema: %v", err)
 	}
-	if err := s.Migrate(context.Background(), string(schema)); err != nil {
+	schema2, err := os.ReadFile("../../../migrations/002_risk_alerts.sql")
+	if err != nil {
+		t.Fatalf("read schema 002: %v", err)
+	}
+	if err := s.Migrate(context.Background(), string(schema)+"\n"+string(schema2)); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// Start each test from a clean slate so runs do not pollute each other.
 	if _, err := db.ExecContext(context.Background(), `
-TRUNCATE TABLE records, task_tags, patient_tags, tasks, plans, patients, tags RESTART IDENTITY CASCADE`); err != nil {
+TRUNCATE TABLE alert_logs, alerts, task_metrics, metric_rules, records, task_tags, patient_tags, tasks, plans, patients, tags RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return s, func() { db.Close() }
@@ -104,10 +108,10 @@ func TestPGPlanWithTasks(t *testing.T) {
 	}
 	// Complete the first task.
 	rec := &domain.Record{Result: "ok", ContactMethod: "phone"}
-	if err := s.CompleteTask(ctx, items[0].ID, items[0].Version, rec); err != nil {
+	if err := s.CompleteTask(ctx, items[0].ID, items[0].Version, rec, nil, nil); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if err := s.CompleteTask(ctx, items[0].ID, items[0].Version, rec); err == nil {
+	if err := s.CompleteTask(ctx, items[0].ID, items[0].Version, rec, nil, nil); err == nil {
 		t.Fatal("expected conflict on duplicate completion")
 	}
 }
@@ -145,5 +149,131 @@ func TestPGBatchOverdueAndStats(t *testing.T) {
 	fmt.Printf("stats: %+v\n", st)
 	if st.Overdue != 3 || st.Total != 3 {
 		t.Fatalf("stats wrong: %+v", st)
+	}
+}
+
+func ptrF(f float64) *float64 { return &f }
+
+func TestPGRiskAlertClosedLoop(t *testing.T) {
+	s, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	p := &domain.Patient{Name: "Risk Patient", Phone: "13800138000"}
+	if err := s.CreatePatient(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	rule := &domain.MetricRule{
+		Metric: "sbp", Name: "Systolic BP", Unit: "mmHg",
+		LowThreshold: ptrF(140), MediumThreshold: ptrF(160), HighThreshold: ptrF(180),
+		Enabled: true, CreatedBy: "dr1", UpdatedBy: "dr1",
+	}
+	if err := s.CreateMetricRule(ctx, rule); err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	if rule.ID == 0 || rule.Version != 0 {
+		t.Fatalf("rule not populated: %+v", rule)
+	}
+	got, err := s.GetMetricRule(ctx, rule.ID)
+	if err != nil {
+		t.Fatalf("get rule: %v", err)
+	}
+	if !got.Enabled || got.HighThreshold == nil || *got.HighThreshold != 180 {
+		t.Fatalf("rule: %+v", got)
+	}
+	// Disable the rule.
+	got.Enabled = false
+	got.UpdatedBy = "admin"
+	if err := s.UpdateMetricRule(ctx, got); err != nil {
+		t.Fatalf("update rule: %v", err)
+	}
+	rules, _, _ := s.ListMetricRules(ctx, domain.MetricRuleFilter{Enabled: "false"})
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 disabled rule, got %d", len(rules))
+	}
+	// Re-enable.
+	got.Enabled = true
+	if err := s.UpdateMetricRule(ctx, got); err != nil {
+		t.Fatalf("re-enable rule: %v", err)
+	}
+
+	// Plan + tasks.
+	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	plan := &domain.Plan{PatientID: p.ID, Name: "Weekly", IntervalDays: 7, StartDate: start, EndDate: start.AddDate(0, 0, 21), OwnerID: "dr1", Status: domain.StatusActive}
+	tasks := []domain.Task{{PatientID: p.ID, OwnerID: "dr1", PlannedDate: start, Status: domain.TaskPending}}
+	if err := s.CreatePlanWithTasks(ctx, plan, tasks); err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	items, _, _ := s.ListTasks(ctx, domain.TaskFilter{OwnerID: "dr1"})
+	task := items[0]
+
+	// Complete with a high value -> alert.
+	rec := &domain.Record{Result: "BP high", ContactMethod: "phone", CreatedBy: "nurse1"}
+	metrics := []domain.MetricValue{{Metric: "sbp", Value: 190}}
+	alerts := []domain.Alert{{Metric: "sbp", RuleID: rule.ID, Value: 190, Level: domain.AlertHigh, Message: "high"}}
+	if err := s.CompleteTask(ctx, task.ID, task.Version, rec, metrics, alerts); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	als, total, err := s.ListAlerts(ctx, domain.AlertFilter{TaskID: task.ID})
+	if err != nil {
+		t.Fatalf("list alerts: %v", err)
+	}
+	if total != 1 || als[0].Level != domain.AlertHigh || als[0].Status != domain.AlertPending {
+		t.Fatalf("alert: %+v total=%d", als, total)
+	}
+	if als[0].PatientID != p.ID || als[0].RecordID == nil {
+		t.Fatalf("alert links: %+v", als[0])
+	}
+	// created log
+	logs, _ := s.ListAlertLogs(ctx, als[0].ID)
+	if len(logs) != 1 || logs[0].Action != domain.AlertActionCreated {
+		t.Fatalf("logs: %+v", logs)
+	}
+
+	// State machine + audit log.
+	a := als[0]
+	if err := s.ResolveAlert(ctx, a.ID, a.Version, "op", ""); err == nil {
+		t.Fatal("expected conflict resolving pending alert")
+	}
+	if err := s.AcknowledgeAlert(ctx, a.ID, a.Version, "nurse1", "noted"); err != nil {
+		t.Fatalf("acknowledge: %v", err)
+	}
+	ackA, _ := s.GetAlert(ctx, a.ID)
+	if ackA.Status != domain.AlertAcknowledged || ackA.AcknowledgedAt == nil {
+		t.Fatalf("ack alert: %+v", ackA)
+	}
+	if err := s.ResolveAlert(ctx, a.ID, ackA.Version, "doctor1", "resolved"); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	resA, _ := s.GetAlert(ctx, a.ID)
+	if resA.Status != domain.AlertResolved {
+		t.Fatalf("resolved alert: %+v", resA)
+	}
+	logs, _ = s.ListAlertLogs(ctx, a.ID)
+	if len(logs) != 3 {
+		t.Fatalf("expected 3 logs, got %d", len(logs))
+	}
+
+	// Risk summary reflects no open alerts after resolution.
+	rs, err := s.PatientRiskSummary(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("risk summary: %v", err)
+	}
+	if rs.OpenCount != 0 {
+		t.Fatalf("open count=%d want 0", rs.OpenCount)
+	}
+
+	// Risk stats: total=1, resolved=1.
+	stats, err := s.RiskStats(ctx, domain.RiskStatsFilter{PatientID: p.ID})
+	if err != nil {
+		t.Fatalf("risk stats: %v", err)
+	}
+	if stats.Total != 1 || stats.Resolved != 1 {
+		t.Fatalf("risk stats: %+v", stats)
+	}
+
+	// Task list has_open_alert filter returns 0 after resolution.
+	openTasks, openTotal, _ := s.ListTasks(ctx, domain.TaskFilter{HasOpenAlert: true})
+	if openTotal != 0 || len(openTasks) != 0 {
+		t.Fatalf("expected 0 tasks with open alert, got %d", openTotal)
 	}
 }

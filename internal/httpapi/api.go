@@ -43,6 +43,19 @@ func (h *Handler) Router() http.Handler {
 	mux.HandleFunc("POST /api/tasks/batch-overdue", h.batchOverdue)
 	mux.HandleFunc("GET /api/tags", h.listTags)
 	mux.HandleFunc("GET /api/stats", h.stats)
+
+	mux.HandleFunc("GET /api/metric-rules", h.listMetricRules)
+	mux.HandleFunc("POST /api/metric-rules", h.createMetricRule)
+	mux.HandleFunc("GET /api/metric-rules/{id}", h.getMetricRule)
+	mux.HandleFunc("PATCH /api/metric-rules/{id}", h.updateMetricRule)
+
+	mux.HandleFunc("GET /api/alerts", h.listAlerts)
+	mux.HandleFunc("GET /api/alerts/{id}", h.getAlert)
+	mux.HandleFunc("GET /api/alerts/{id}/logs", h.listAlertLogs)
+	mux.HandleFunc("POST /api/alerts/{id}/acknowledge", h.acknowledgeAlert)
+	mux.HandleFunc("POST /api/alerts/{id}/resolve", h.resolveAlert)
+
+	mux.HandleFunc("GET /api/risk-stats", h.riskStats)
 	return logMiddleware(recoverMiddleware(mux))
 }
 
@@ -104,7 +117,18 @@ func (h *Handler) getPatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, 200, p)
+	rs, err := h.svc.PatientRiskSummary(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, patientDetail{Patient: p, RiskSummary: rs})
+}
+
+// patientDetail embeds the patient and attaches the current risk summary.
+type patientDetail struct {
+	*domain.Patient
+	RiskSummary *domain.RiskSummary `json:"risk_summary"`
 }
 
 func (h *Handler) updatePatient(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +332,8 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	f := domain.TaskFilter{
 		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
-		Tags: parseTags(q.Get("tags")), Page: page, PerPage: perPage,
+		Tags: parseTags(q.Get("tags")), HasOpenAlert: q.Get("has_open_alert") == "true",
+		Page: page, PerPage: perPage,
 	}
 	items, total, err := h.svc.Store().ListTasks(r.Context(), f)
 	if err != nil {
@@ -319,10 +344,11 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 type completeReq struct {
-	Result         string `json:"result"`
-	ContactMethod  string `json:"contact_method"`
-	NextSuggestion string `json:"next_suggestion"`
-	Version        int    `json:"version"`
+	Result         string               `json:"result"`
+	ContactMethod  string               `json:"contact_method"`
+	NextSuggestion string               `json:"next_suggestion"`
+	Version        int                  `json:"version"`
+	Metrics        []domain.MetricValue `json:"metrics,omitempty"`
 }
 
 func (h *Handler) completeTask(w http.ResponseWriter, r *http.Request) {
@@ -340,7 +366,7 @@ func (h *Handler) completeTask(w http.ResponseWriter, r *http.Request) {
 		Result: req.Result, ContactMethod: req.ContactMethod,
 		NextSuggestion: req.NextSuggestion, CreatedBy: operator(r),
 	}
-	if err := h.svc.CompleteTask(r.Context(), id, req.Version, rec); err != nil {
+	if err := h.svc.CompleteTask(r.Context(), id, req.Version, rec, req.Metrics); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -396,6 +422,235 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, err := h.svc.Store().Stats(r.Context(), from, to)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, st)
+}
+
+// --- metric rules -------------------------------------------------------
+
+type metricRuleReq struct {
+	Metric          string   `json:"metric"`
+	Name            string   `json:"name"`
+	Unit            string   `json:"unit"`
+	LowThreshold    *float64 `json:"low_threshold"`
+	MediumThreshold *float64 `json:"medium_threshold"`
+	HighThreshold   *float64 `json:"high_threshold"`
+	Enabled         *bool    `json:"enabled"`
+	Version         int      `json:"version"`
+}
+
+func (h *Handler) createMetricRule(w http.ResponseWriter, r *http.Request) {
+	var req metricRuleReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	rule := &domain.MetricRule{
+		Metric: req.Metric, Name: req.Name, Unit: req.Unit,
+		LowThreshold: req.LowThreshold, MediumThreshold: req.MediumThreshold, HighThreshold: req.HighThreshold,
+		Enabled: true, CreatedBy: operator(r), UpdatedBy: operator(r),
+	}
+	if req.Enabled != nil {
+		rule.Enabled = *req.Enabled
+	}
+	if err := h.svc.CreateMetricRule(r.Context(), rule); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 201, rule)
+}
+
+func (h *Handler) getMetricRule(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	rule, err := h.svc.Store().GetMetricRule(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rule)
+}
+
+func (h *Handler) updateMetricRule(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req metricRuleReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	cur, err := h.svc.Store().GetMetricRule(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	rule := &domain.MetricRule{
+		ID: id, Metric: req.Metric, Name: req.Name, Unit: req.Unit,
+		LowThreshold: req.LowThreshold, MediumThreshold: req.MediumThreshold, HighThreshold: req.HighThreshold,
+		Enabled: cur.Enabled, Version: req.Version, UpdatedBy: operator(r),
+	}
+	if req.Enabled != nil {
+		rule.Enabled = *req.Enabled
+	}
+	if err := h.svc.UpdateMetricRule(r.Context(), rule); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, rule)
+}
+
+func (h *Handler) listMetricRules(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, perPage := pagination(r)
+	f := domain.MetricRuleFilter{
+		Metric: q.Get("metric"), Enabled: q.Get("enabled"),
+		Page: page, PerPage: perPage,
+	}
+	items, total, err := h.svc.Store().ListMetricRules(r.Context(), f)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, domain.Page{Data: items, Total: total, Page: page, PerPage: perPage})
+}
+
+// --- alerts & risk ------------------------------------------------------
+
+func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, perPage := pagination(r)
+	from, err := parseDate(q.Get("from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	f := domain.AlertFilter{
+		PatientID: int64(atoiDefault(q.Get("patient_id"), 0)),
+		TaskID:    int64(atoiDefault(q.Get("task_id"), 0)),
+		Level:     q.Get("level"), Status: q.Get("status"),
+		From: from, To: to, Page: page, PerPage: perPage,
+	}
+	items, total, err := h.svc.Store().ListAlerts(r.Context(), f)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, domain.Page{Data: items, Total: total, Page: page, PerPage: perPage})
+}
+
+func (h *Handler) getAlert(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	a, err := h.svc.Store().GetAlert(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, a)
+}
+
+func (h *Handler) listAlertLogs(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	items, err := h.svc.Store().ListAlertLogs(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, domain.Page{Data: items, Total: len(items), Page: 1, PerPage: len(items)})
+}
+
+type alertActionReq struct {
+	Version int    `json:"version"`
+	Note    string `json:"note"`
+}
+
+func (h *Handler) acknowledgeAlert(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req alertActionReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if err := h.svc.AcknowledgeAlert(r.Context(), id, req.Version, operator(r), req.Note); err != nil {
+		writeErr(w, err)
+		return
+	}
+	a, err := h.svc.Store().GetAlert(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, a)
+}
+
+func (h *Handler) resolveAlert(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req alertActionReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if err := h.svc.ResolveAlert(r.Context(), id, req.Version, operator(r), req.Note); err != nil {
+		writeErr(w, err)
+		return
+	}
+	a, err := h.svc.Store().GetAlert(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, a)
+}
+
+func (h *Handler) riskStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, err := parseDate(q.Get("from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !to.IsZero() {
+		to = to.AddDate(0, 0, 1).Add(-time.Nanosecond)
+	}
+	f := domain.RiskStatsFilter{
+		PatientID: int64(atoiDefault(q.Get("patient_id"), 0)),
+		From:      from, To: to,
+	}
+	st, err := h.svc.RiskStats(r.Context(), f)
 	if err != nil {
 		writeErr(w, err)
 		return
