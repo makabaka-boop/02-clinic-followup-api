@@ -1,0 +1,15 @@
+# Build artifacts
+*.out
+*.test
+/bin/
+/out/
+
+# Local caches
+vendor/
+
+# Editor / OS
+.git/
+.DS_Store
+*.swp
+.idea/
+.vscode/
