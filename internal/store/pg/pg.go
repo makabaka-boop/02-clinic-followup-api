@@ -89,6 +89,9 @@ func (s *Store) CreatePatient(ctx context.Context, p *domain.Patient) error {
 }
 
 func (s *Store) createPatient(ctx context.Context, q DBTX, p *domain.Patient) error {
+	if p.Status == "" {
+		p.Status = domain.StatusActive
+	}
 	err := q.QueryRowContext(ctx, `INSERT INTO patients
 (name,phone,gender,birth_date,notes,status,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 RETURNING id,version,created_at,updated_at`,
@@ -122,14 +125,18 @@ created_at,updated_at,created_by,updated_by FROM patients WHERE id=$1`, id).Scan
 
 func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	return s.inTx(ctx, func(q DBTX) error {
+		// status is governed by the archive endpoint; a PATCH that omits it
+		// must not clobber the existing value. Archived patients are immutable.
 		err := q.QueryRowContext(ctx, `UPDATE patients SET name=$1,phone=$2,gender=$3,birth_date=$4,
-notes=$5,status=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9
-RETURNING version,updated_at`,
+notes=$5,status=COALESCE(NULLIF($6,''),status),updated_by=$7,updated_at=now(),version=version+1
+WHERE id=$8 AND version=$9 AND status<>$10
+RETURNING status,version,updated_at`,
 			p.Name, p.Phone, p.Gender, p.BirthDate, p.Notes, p.Status, p.UpdatedBy, p.ID, p.Version,
-		).Scan(&p.Version, &p.UpdatedAt)
+			domain.StatusArchived,
+		).Scan(&p.Status, &p.Version, &p.UpdatedAt)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return errs.Conflict("patient was modified by another user (version mismatch)")
+				return errs.Conflict("patient was modified, archived, or version mismatch")
 			}
 			return pgErr(err)
 		}
@@ -184,6 +191,14 @@ ORDER BY p.id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 	if err != nil {
 		return nil, 0, err
 	}
+	// Hydrate tags for the current page so list responses match detail views.
+	for k := range items {
+		tags, err := entityTags(ctx, s.db, "patient", items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		items[k].Tags = tags
+	}
 	return items, total, nil
 }
 
@@ -235,20 +250,100 @@ status,notes,version,created_at,updated_at,created_by,updated_by FROM plans WHER
 	return p, nil
 }
 
-func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
-	err := s.db.QueryRowContext(ctx, `UPDATE plans SET name=$1,interval_days=$2,start_date=$3,end_date=$4,
-owner_id=$5,notes=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9 AND status=$10
-RETURNING version,updated_at`,
-		p.Name, p.IntervalDays, p.StartDate, p.EndDate, p.OwnerID, p.Notes, p.UpdatedBy,
-		p.ID, p.Version, domain.StatusActive,
-	).Scan(&p.Version, &p.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return errs.Conflict("plan was modified, archived, or version mismatch")
+func (s *Store) UpdatePlanWithTasks(ctx context.Context, p *domain.Plan, tasks []domain.Task) error {
+	return s.inTx(ctx, func(q DBTX) error {
+		var oldStart, oldEnd time.Time
+		var oldInterval int
+		if err := q.QueryRowContext(ctx, `SELECT start_date,end_date,interval_days FROM plans WHERE id=$1`, p.ID).
+			Scan(&oldStart, &oldEnd, &oldInterval); err != nil {
+			return pgErr(err)
 		}
-		return pgErr(err)
-	}
-	return nil
+		err := q.QueryRowContext(ctx, `UPDATE plans SET name=$1,interval_days=$2,start_date=$3,end_date=$4,
+owner_id=$5,notes=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9 AND status<>$10
+RETURNING version,updated_at`,
+			p.Name, p.IntervalDays, p.StartDate, p.EndDate, p.OwnerID, p.Notes, p.UpdatedBy,
+			p.ID, p.Version, domain.StatusArchived,
+		).Scan(&p.Version, &p.UpdatedAt)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errs.Conflict("plan was modified, archived, or version mismatch")
+			}
+			return pgErr(err)
+		}
+		// Push the new owner to every non-completed task so assignments stay in sync.
+		if _, err := q.ExecContext(ctx, `UPDATE tasks SET owner_id=$1,updated_at=now(),version=version+1
+WHERE plan_id=$2 AND status<>$3`, p.OwnerID, p.ID, domain.TaskCompleted); err != nil {
+			return pgErr(err)
+		}
+		dateChanged := !sameDay(oldStart, p.StartDate) || !sameDay(oldEnd, p.EndDate) || oldInterval != p.IntervalDays
+		if dateChanged {
+			// Regenerate pending tasks while preserving completed ones as history.
+			// Sever pending retry links first so the self-referential source_task_id
+			// FK (ON DELETE RESTRICT) does not block removal of the old tasks.
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET source_task_id=NULL
+WHERE plan_id=$1 AND status<>$2`, p.ID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+			if _, err := q.ExecContext(ctx, `DELETE FROM task_tags WHERE task_id IN
+(SELECT id FROM tasks WHERE plan_id=$1 AND status<>$2)`, p.ID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+			if _, err := q.ExecContext(ctx, `DELETE FROM tasks WHERE plan_id=$1 AND status<>$2`,
+				p.ID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+			for k := range tasks {
+				t := &tasks[k]
+				t.PlanID, t.PatientID, t.OwnerID = p.ID, p.PatientID, p.OwnerID
+				if err := q.QueryRowContext(ctx, `INSERT INTO tasks (plan_id,patient_id,owner_id,planned_date,status)
+VALUES ($1,$2,$3,$4,$5) RETURNING id,version,created_at,updated_at`,
+					t.PlanID, t.PatientID, t.OwnerID, t.PlannedDate, t.Status,
+				).Scan(&t.ID, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
+					return pgErr(err)
+				}
+				if len(p.Tags) > 0 {
+					if err := setEntityTags(ctx, q, "task", t.ID, p.Tags); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			// Re-sync tags on non-completed tasks (completed tasks keep their history).
+			rows, err := q.QueryContext(ctx, `SELECT id FROM tasks WHERE plan_id=$1 AND status<>$2`,
+				p.ID, domain.TaskCompleted)
+			if err != nil {
+				return pgErr(err)
+			}
+			var ids []int64
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return pgErr(err)
+				}
+				ids = append(ids, id)
+			}
+			rows.Close()
+			if err := pgErr(rows.Err()); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if err := setEntityTags(ctx, q, "task", id, p.Tags); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func sameDay(a, b time.Time) bool {
+	a, b = truncateUTC(a), truncateUTC(b)
+	return a.Equal(b)
+}
+
+func truncateUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 }
 
 func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op string) error {
@@ -302,7 +397,18 @@ ORDER BY id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 		}
 		items = append(items, p)
 	}
-	return items, total, pgErr(rows.Err())
+	if err := pgErr(rows.Err()); err != nil {
+		return nil, 0, err
+	}
+	// Hydrate tags for the current page so list responses match detail views.
+	for k := range items {
+		tags, err := planTags(ctx, s.db, items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		items[k].Tags = tags
+	}
+	return items, total, nil
 }
 
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
@@ -351,12 +457,9 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 		i++
 	}
 	if !f.PlannedTo.IsZero() {
-		// Known defect: retry list end date is exclusive.
-		if f.RetryOnly {
-			where = append(where, fmt.Sprintf("t.planned_date<$%d", i))
-		} else {
-			where = append(where, fmt.Sprintf("t.planned_date<=$%d", i))
-		}
+		// End date is inclusive for both normal and retry-only listings so
+		// tasks planned on that day are not dropped.
+		where = append(where, fmt.Sprintf("t.planned_date<=$%d", i))
 		args = append(args, f.PlannedTo)
 		i++
 	}
@@ -367,9 +470,10 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 			args = append(args, f.Tags[k])
 			i++
 		}
+		// A task must carry ALL requested tags (combination filter), not any of them.
 		where = append(where, fmt.Sprintf(
-			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s))",
-			strings.Join(ph, ",")))
+			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s) GROUP BY tt.task_id HAVING COUNT(*)=%d)",
+			strings.Join(ph, ","), len(f.Tags)))
 	}
 	whereSQL := strings.Join(where, " AND ")
 	var total int
@@ -422,9 +526,12 @@ func (s *Store) CompleteTaskWithOutcome(ctx context.Context, taskID int64, versi
 		if status == domain.TaskCompleted {
 			return errs.Conflict("task already completed; duplicate submission rejected")
 		}
-		err = q.QueryRowContext(ctx, `INSERT INTO records (task_id,result,contact_method,next_suggestion,created_by)
-VALUES ($1,$2,$3,$4,$5) RETURNING id,created_at`,
-			taskID, rec.Result, rec.ContactMethod, rec.NextSuggestion, rec.CreatedBy,
+		// Persist the scheduled retry date from the outcome; keep the record
+		// struct in sync so callers see the same value that was stored.
+		rec.RetryDate = retryDate
+		err = q.QueryRowContext(ctx, `INSERT INTO records (task_id,result,contact_method,next_suggestion,retry_date,created_by)
+VALUES ($1,$2,$3,$4,$5,$6) RETURNING id,created_at`,
+			taskID, rec.Result, rec.ContactMethod, rec.NextSuggestion, rec.RetryDate, rec.CreatedBy,
 		).Scan(&rec.ID, &rec.CreatedAt)
 		if err != nil {
 			return pgErr(err)
@@ -449,13 +556,41 @@ SELECT plan_id,patient_id,owner_id,$1,$2,id,retry_sequence+1 FROM tasks WHERE id
 			if err != nil {
 				return pgErr(err)
 			}
+			// Inherit the source task's tags so retry tasks are discoverable by tag.
+			sourceTags, err := entityTags(ctx, q, "task", taskID)
+			if err != nil {
+				return err
+			}
+			if len(sourceTags) > 0 {
+				if err := setEntityTags(ctx, q, "task", nextID, sourceTags); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
 }
 
 func (s *Store) ListRetryChain(ctx context.Context, taskID int64) ([]domain.Task, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE chain AS (SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,record_id,version,created_at,updated_at,COALESCE(source_task_id,0),retry_sequence,COALESCE(followup_task_id,0) FROM tasks WHERE id=$1 UNION ALL SELECT t.id,t.plan_id,t.patient_id,t.owner_id,t.planned_date,t.status,t.completed_at,t.record_id,t.version,t.created_at,t.updated_at,COALESCE(t.source_task_id,0),t.retry_sequence,COALESCE(t.followup_task_id,0) FROM tasks t JOIN chain c ON t.source_task_id=c.id) SELECT * FROM chain ORDER BY retry_sequence`, taskID)
+	// Walk from the given task up to the chain root, then recurse forward
+	// through follow-up tasks so the full history is returned regardless of
+	// which node in the chain was queried.
+	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE
+upward AS (
+	SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,record_id,version,created_at,updated_at,COALESCE(source_task_id,0) AS source_task_id,retry_sequence,COALESCE(followup_task_id,0) AS followup_task_id
+	FROM tasks WHERE id=$1
+	UNION ALL
+	SELECT t.id,t.plan_id,t.patient_id,t.owner_id,t.planned_date,t.status,t.completed_at,t.record_id,t.version,t.created_at,t.updated_at,COALESCE(t.source_task_id,0),t.retry_sequence,COALESCE(t.followup_task_id,0)
+	FROM tasks t JOIN upward u ON t.id=u.source_task_id
+),
+root AS (SELECT * FROM upward WHERE source_task_id=0),
+chain AS (
+	SELECT * FROM root
+	UNION ALL
+	SELECT t.id,t.plan_id,t.patient_id,t.owner_id,t.planned_date,t.status,t.completed_at,t.record_id,t.version,t.created_at,t.updated_at,COALESCE(t.source_task_id,0),t.retry_sequence,COALESCE(t.followup_task_id,0)
+	FROM tasks t JOIN chain c ON t.source_task_id=c.id
+)
+SELECT id,plan_id,patient_id,owner_id,planned_date,status,completed_at,record_id,version,created_at,updated_at,source_task_id,retry_sequence,followup_task_id FROM chain ORDER BY retry_sequence`, taskID)
 	if err != nil {
 		return nil, pgErr(err)
 	}
@@ -492,11 +627,11 @@ func (s *Store) ReassignTask(ctx context.Context, taskID int64, version int, toO
 		if err := checkRows(res, "task"); err != nil {
 			return err
 		}
-		if err := q.QueryRowContext(ctx, `INSERT INTO task_transfers(task_id,from_owner_id,to_owner_id,reason,operator) VALUES($1,$2,$3,$4,$5) RETURNING id,created_at`, taskID, toOwner, toOwner, reason, operator).Scan(&out.ID, &out.CreatedAt); err != nil {
+		if err := q.QueryRowContext(ctx, `INSERT INTO task_transfers(task_id,from_owner_id,to_owner_id,reason,operator) VALUES($1,$2,$3,$4,$5) RETURNING id,created_at`, taskID, from, toOwner, reason, operator).Scan(&out.ID, &out.CreatedAt); err != nil {
 			return pgErr(err)
 		}
 		out.TaskID = taskID
-		out.FromOwnerID = toOwner
+		out.FromOwnerID = from
 		out.ToOwnerID = toOwner
 		out.Reason = reason
 		out.Operator = operator
@@ -565,7 +700,7 @@ WHERE status=$2 AND planned_date<$3`,
 }
 
 func (s *Store) ListRecords(ctx context.Context, taskID int64) ([]domain.Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,result,contact_method,next_suggestion,
+	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,result,contact_method,next_suggestion,retry_date,
 created_at,created_by FROM records WHERE task_id=$1 ORDER BY id DESC`, taskID)
 	if err != nil {
 		return nil, pgErr(err)
@@ -574,7 +709,7 @@ created_at,created_by FROM records WHERE task_id=$1 ORDER BY id DESC`, taskID)
 	var items []domain.Record
 	for rows.Next() {
 		var r domain.Record
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.Result, &r.ContactMethod, &r.NextSuggestion, &r.CreatedAt, &r.CreatedBy); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Result, &r.ContactMethod, &r.NextSuggestion, &r.RetryDate, &r.CreatedAt, &r.CreatedBy); err != nil {
 			return nil, pgErr(err)
 		}
 		items = append(items, r)

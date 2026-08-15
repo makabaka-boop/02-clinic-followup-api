@@ -87,9 +87,13 @@ CREATE TABLE IF NOT EXISTS records (
     result           TEXT        NOT NULL,
     contact_method   TEXT        NOT NULL,
     next_suggestion  TEXT        NOT NULL DEFAULT '',
+    retry_date       DATE,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_by       TEXT        NOT NULL DEFAULT ''
 );
+
+-- Persist the scheduled retry date captured when a no_answer outcome is recorded.
+ALTER TABLE records ADD COLUMN IF NOT EXISTS retry_date DATE;
 
 -- No ON DELETE CASCADE on patients/plans: business data must be retained.
 

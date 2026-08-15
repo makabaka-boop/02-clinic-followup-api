@@ -119,8 +119,8 @@ func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	if !ok {
 		return errs.NotFound("patient %d not found", p.ID)
 	}
-	if cur.Version != p.Version {
-		return errs.Conflict("patient was modified by another user (version mismatch)")
+	if cur.Version != p.Version || cur.Status == domain.StatusArchived {
+		return errs.Conflict("patient was modified, archived, or version mismatch")
 	}
 	p.Version = cur.Version + 1
 	p.UpdatedAt = s.now()
@@ -233,7 +233,7 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*domain.Plan, error) {
 	return &cp, nil
 }
 
-func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
+func (s *Store) UpdatePlanWithTasks(ctx context.Context, p *domain.Plan, tasks []domain.Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.plans[p.ID]
@@ -248,6 +248,53 @@ func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	p.CreatedAt, p.CreatedBy = cur.CreatedAt, cur.CreatedBy
 	if p.Status == "" {
 		p.Status = cur.Status
+	}
+	dateChanged := !truncateDate(cur.StartDate).Equal(truncateDate(p.StartDate)) ||
+		!truncateDate(cur.EndDate).Equal(truncateDate(p.EndDate)) ||
+		cur.IntervalDays != p.IntervalDays
+	if dateChanged {
+		// Regenerate pending tasks; completed tasks are retained as history.
+		removed := map[int64]bool{}
+		for id, t := range s.tasks {
+			if t.PlanID == p.ID && t.Status != domain.TaskCompleted {
+				removed[id] = true
+				delete(s.tasks, id)
+				delete(s.tTags, id)
+			}
+		}
+		// Mirror the DB's ON DELETE SET NULL: drop stale follow-up pointers on
+		// retained (completed) tasks whose follow-up task was regenerated away.
+		for _, t := range s.tasks {
+			if t.PlanID == p.ID && t.FollowupTaskID != 0 && removed[t.FollowupTaskID] {
+				t.FollowupTaskID = 0
+			}
+		}
+		for k := range tasks {
+			t := tasks[k]
+			t.ID = s.id()
+			t.PlanID, t.PatientID, t.OwnerID = p.ID, p.PatientID, p.OwnerID
+			t.Status = domain.TaskPending
+			t.Version = 0
+			t.CreatedAt = s.now()
+			t.UpdatedAt = t.CreatedAt
+			cp := t
+			s.tasks[t.ID] = &cp
+			if len(p.Tags) > 0 {
+				s.ensureTags(p.Tags)
+				s.tTags[t.ID] = tagSet(p.Tags)
+			}
+		}
+	} else {
+		// Sync owner and tags onto existing non-completed tasks.
+		for _, t := range s.tasks {
+			if t.PlanID == p.ID && t.Status != domain.TaskCompleted {
+				t.OwnerID = p.OwnerID
+				t.Version++
+				t.UpdatedAt = s.now()
+				s.ensureTags(p.Tags)
+				s.tTags[t.ID] = tagSet(p.Tags)
+			}
+		}
 	}
 	s.plans[p.ID] = p
 	return nil
@@ -291,9 +338,24 @@ func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Pl
 	st, en := pageBounds(total, f.Page, f.PerPage)
 	out := make([]domain.Plan, 0, en-st)
 	for _, p := range sel[st:en] {
-		out = append(out, *p)
+		cp := *p
+		cp.Tags = s.planTags(p.ID)
+		out = append(out, cp)
 	}
 	return out, total, nil
+}
+
+// planTags returns the distinct tag names attached to the plan's tasks.
+func (s *Store) planTags(planID int64) []string {
+	set := map[string]bool{}
+	for _, t := range s.tasks {
+		if t.PlanID == planID {
+			for n := range s.tTags[t.ID] {
+				set[n] = true
+			}
+		}
+	}
+	return sortedKeys(set)
 }
 
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
@@ -345,8 +407,8 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 		if !f.PlannedFrom.IsZero() && t.PlannedDate.Before(f.PlannedFrom) {
 			continue
 		}
-		// Known defect: retry list's end date is treated as exclusive.
-		if !f.PlannedTo.IsZero() && ((f.RetryOnly && !t.PlannedDate.Before(f.PlannedTo)) || (!f.RetryOnly && t.PlannedDate.After(f.PlannedTo))) {
+		// End date is inclusive for both normal and retry-only listings.
+		if !f.PlannedTo.IsZero() && t.PlannedDate.After(f.PlannedTo) {
 			continue
 		}
 		if !allTags(s.tTags[t.ID], f.Tags) {
@@ -391,6 +453,7 @@ func (s *Store) CompleteTaskWithOutcome(ctx context.Context, taskID int64, versi
 	rec.ID = s.id()
 	rec.TaskID = taskID
 	rec.CreatedAt = s.now()
+	rec.RetryDate = retryDate
 	s.records[rec.ID] = rec
 	now := s.now()
 	t.Status = domain.TaskCompleted
@@ -406,6 +469,12 @@ func (s *Store) CompleteTaskWithOutcome(ctx context.Context, taskID int64, versi
 			}
 		}
 		nt := &domain.Task{ID: s.id(), PlanID: t.PlanID, PatientID: t.PatientID, OwnerID: t.OwnerID, PlannedDate: truncateDate(*retryDate), Status: domain.TaskPending, Version: 0, CreatedAt: now, UpdatedAt: now, SourceTaskID: t.ID, RetrySequence: seq}
+		// Inherit the source task's tags so retry tasks are discoverable by tag.
+		if set, ok := s.tTags[t.ID]; ok {
+			tags := sortedKeys(set)
+			s.ensureTags(tags)
+			s.tTags[nt.ID] = tagSet(tags)
+		}
 		s.tasks[nt.ID] = nt
 		t.FollowupTaskID = nt.ID
 	}
@@ -462,8 +531,8 @@ func (s *Store) ReassignTask(ctx context.Context, taskID int64, version int, toO
 	if t.Version != version {
 		return nil, errs.Conflict("task was modified by another user (version mismatch)")
 	}
-	// Known defect: the audit row loses the original owner.
-	log := &domain.TransferLog{ID: s.id(), TaskID: taskID, FromOwnerID: toOwner, ToOwnerID: toOwner, Reason: reason, Operator: operator, CreatedAt: s.now()}
+	from := t.OwnerID
+	log := &domain.TransferLog{ID: s.id(), TaskID: taskID, FromOwnerID: from, ToOwnerID: toOwner, Reason: reason, Operator: operator, CreatedAt: s.now()}
 	t.OwnerID = toOwner
 	t.Version++
 	t.UpdatedAt = log.CreatedAt

@@ -245,3 +245,77 @@ func TestInvalidJSON(t *testing.T) {
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 func itoaI(n int) string  { return strconv.Itoa(n) }
+
+// TestListTasksRejectsInvalidDate verifies that an invalid planned_from or
+// planned_to query parameter returns an error instead of being silently ignored.
+func TestListTasksRejectsInvalidDate(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	for _, q := range []string{"planned_from=not-a-date", "planned_to=2026-13-99"} {
+		w := do(t, r, "GET", "/api/tasks?"+q, "")
+		if w.Code != 400 {
+			t.Fatalf("%s: expected 400, got %d: %s", q, w.Code, w.Body.String())
+		}
+	}
+}
+
+// TestPlanUpdateSyncsTasksViaHTTP verifies the full PATCH /api/plans/{id} flow
+// propagates a new owner to already-generated tasks.
+func TestPlanUpdateSyncsTasksViaHTTP(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	pid := createPatient(t, r)
+	body := `{"patient_id":` + itoa(pid) + `,"name":"weekly","interval_days":7,` +
+		`"start_date":"2026-06-16","end_date":"2026-06-30","owner_id":"dr1","tags":["cardio"]}`
+	w := do(t, r, "POST", "/api/plans", body)
+	if w.Code != 201 {
+		t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+	}
+	var plan domain.Plan
+	json.Unmarshal(w.Body.Bytes(), &plan)
+
+	// Update owner via PATCH (same dates/interval).
+	upd := `{"name":"weekly","interval_days":7,"start_date":"2026-06-16","end_date":"2026-06-30",` +
+		`"owner_id":"dr2","tags":["cardio"],"version":` + itoaI(plan.Version) + `}`
+	w = do(t, r, "PATCH", "/api/plans/"+itoa(plan.ID), upd)
+	if w.Code != 200 {
+		t.Fatalf("update plan: %d %s", w.Code, w.Body.String())
+	}
+	// Tasks should now be owned by dr2.
+	w = do(t, r, "GET", "/api/tasks?owner_id=dr2", "")
+	if w.Code != 200 {
+		t.Fatalf("list tasks: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	if pg.Total != 3 {
+		t.Fatalf("expected 3 synced tasks under dr2, got %d", pg.Total)
+	}
+}
+
+// TestPatientListReturnsTagsHTTP verifies the patient list endpoint returns tags.
+func TestPatientListReturnsTagsHTTP(t *testing.T) {
+	h, _ := newAPI(t)
+	r := h.Router()
+	createPatient(t, r) // creates with tag "diabetes"
+	w := do(t, r, "GET", "/api/patients?per_page=10", "")
+	if w.Code != 200 {
+		t.Fatalf("list: %d %s", w.Code, w.Body.String())
+	}
+	var pg domain.Page
+	json.Unmarshal(w.Body.Bytes(), &pg)
+	arr := pg.Data.([]any)
+	if len(arr) != 1 {
+		t.Fatalf("expected 1 patient, got %d", len(arr))
+	}
+	tags := arr[0].(map[string]any)["tags"].([]any)
+	found := false
+	for _, tg := range tags {
+		if tg.(string) == "diabetes" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected patient list to include diabetes tag, got %v", tags)
+	}
+}

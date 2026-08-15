@@ -158,7 +158,6 @@ type TaskFilter struct {
 	Page        int
 	PerPage     int
 }
-
 type OwnerWorkload struct {
 	OwnerID   string  `json:"owner_id"`
 	Total     int     `json:"total"`
@@ -197,7 +196,11 @@ type Store interface {
 
 	CreatePlanWithTasks(ctx context.Context, plan *Plan, tasks []Task) error // transactional
 	GetPlan(ctx context.Context, id int64) (*Plan, error)
-	UpdatePlan(ctx context.Context, p *Plan) error
+	// UpdatePlanWithTasks transactionally updates the plan row and synchronises
+	// already-generated tasks: owner_id and tags are pushed to every
+	// non-completed task; when the date range or interval changes, pending
+	// tasks are regenerated (completed tasks are preserved as history).
+	UpdatePlanWithTasks(ctx context.Context, p *Plan, tasks []Task) error
 	ArchivePlan(ctx context.Context, id int64, version int, op string) error
 	ListPlans(ctx context.Context, f PlanFilter) ([]Plan, int, error)
 

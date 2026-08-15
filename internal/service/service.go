@@ -97,7 +97,28 @@ func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	if p.EndDate.Before(p.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
-	return s.store.UpdatePlan(ctx, p)
+	// The plan's patient is immutable; carry the persisted value so generated
+	// tasks reference the right patient even when the request omits patient_id.
+	existing, err := s.store.GetPlan(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	if existing.Status == domain.StatusArchived {
+		return errs.Validation("plan %d is archived; cannot update", p.ID)
+	}
+	p.PatientID = existing.PatientID
+	p.CreatedBy = existing.CreatedBy
+	p.CreatedAt = existing.CreatedAt
+	p.Status = existing.Status
+	p.Tags = normaliseTags(p.Tags)
+	tasks := GenerateTasks(p)
+	if len(tasks) == 0 {
+		return errs.Validation("plan produces no tasks; check date range and interval")
+	}
+	if len(tasks) > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", len(tasks), domain.MaxGeneratedTasks)
+	}
+	return s.store.UpdatePlanWithTasks(ctx, p, tasks)
 }
 
 func validatePlan(p *domain.Plan) error {

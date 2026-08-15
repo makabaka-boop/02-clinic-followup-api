@@ -311,8 +311,16 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
-	from, _ := parseDate(q.Get("planned_from"))
-	to, _ := parseDate(q.Get("planned_to"))
+	from, err := parseDate(q.Get("planned_from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("planned_to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := domain.TaskFilter{
 		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
@@ -578,9 +586,11 @@ func parseDate(s string) (time.Time, error) {
 }
 
 func parseTags(s string) []string {
+	seen := map[string]bool{}
 	var tags []string
 	for _, t := range strings.Split(s, ",") {
-		if t = strings.TrimSpace(t); t != "" {
+		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+			seen[t] = true
 			tags = append(tags, t)
 		}
 	}
