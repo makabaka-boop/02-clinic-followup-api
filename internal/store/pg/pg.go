@@ -123,9 +123,10 @@ created_at,updated_at,created_by,updated_by FROM patients WHERE id=$1`, id).Scan
 func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	return s.inTx(ctx, func(q DBTX) error {
 		err := q.QueryRowContext(ctx, `UPDATE patients SET name=$1,phone=$2,gender=$3,birth_date=$4,
-notes=$5,status=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9
+notes=$5,status=COALESCE(NULLIF($6,''),status),updated_by=$7,updated_at=now(),version=version+1
+WHERE id=$8 AND version=$9 AND status<>$10
 RETURNING version,updated_at`,
-			p.Name, p.Phone, p.Gender, p.BirthDate, p.Notes, p.Status, p.UpdatedBy, p.ID, p.Version,
+			p.Name, p.Phone, p.Gender, p.BirthDate, p.Notes, p.Status, p.UpdatedBy, p.ID, p.Version, domain.StatusArchived,
 		).Scan(&p.Version, &p.UpdatedAt)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -133,18 +134,39 @@ RETURNING version,updated_at`,
 			}
 			return pgErr(err)
 		}
-		return setEntityTags(ctx, q, "patient", p.ID, p.Tags)
+		if err := setEntityTags(ctx, q, "patient", p.ID, p.Tags); err != nil {
+			return err
+		}
+		if p.Status == domain.StatusArchived {
+			if _, err := q.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),version=version+1 WHERE patient_id=$3 AND status<>$1`, domain.StatusArchived, p.UpdatedBy, p.ID); err != nil {
+				return pgErr(err)
+			}
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1 WHERE patient_id=$2 AND status NOT IN ($1,$3)`, domain.TaskCancelled, p.ID, domain.TaskCompleted); err != nil {
+				return pgErr(err)
+			}
+		}
+		return nil
 	})
 }
 
 func (s *Store) ArchivePatient(ctx context.Context, id int64, version int, op string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE patients SET status=$1,updated_by=$2,updated_at=now(),
-version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
-		domain.StatusArchived, op, id, version)
-	if err != nil {
+	return s.inTx(ctx, func(q DBTX) error {
+		res, err := q.ExecContext(ctx, `UPDATE patients SET status=$1,updated_by=$2,updated_at=now(),
+version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`, domain.StatusArchived, op, id, version)
+		if err != nil {
+			return pgErr(err)
+		}
+		if err := checkRows(res, "patient"); err != nil {
+			return err
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),version=version+1
+WHERE patient_id=$3 AND status<>$1`, domain.StatusArchived, op, id); err != nil {
+			return pgErr(err)
+		}
+		_, err = q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
+WHERE patient_id=$2 AND status NOT IN ($1,$3)`, domain.TaskCancelled, id, domain.TaskCompleted)
 		return pgErr(err)
-	}
-	return checkRows(res, "patient")
+	})
 }
 
 func (s *Store) ListPatients(ctx context.Context, f domain.PatientFilter) ([]domain.Patient, int, error) {
@@ -183,6 +205,12 @@ ORDER BY p.id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 	items, err := scanPatients(ctx, rows)
 	if err != nil {
 		return nil, 0, err
+	}
+	for k := range items {
+		items[k].Tags, err = entityTags(ctx, s.db, "patient", items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	return items, total, nil
 }
@@ -235,30 +263,119 @@ status,notes,version,created_at,updated_at,created_by,updated_by FROM plans WHER
 	return p, nil
 }
 
-func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan) error {
-	err := s.db.QueryRowContext(ctx, `UPDATE plans SET name=$1,interval_days=$2,start_date=$3,end_date=$4,
+func (s *Store) UpdatePlan(ctx context.Context, p *domain.Plan, generated []domain.Task) error {
+	return s.inTx(ctx, func(q DBTX) error {
+		err := q.QueryRowContext(ctx, `UPDATE plans SET name=$1,interval_days=$2,start_date=$3,end_date=$4,
 owner_id=$5,notes=$6,updated_by=$7,updated_at=now(),version=version+1 WHERE id=$8 AND version=$9 AND status=$10
-RETURNING version,updated_at`,
-		p.Name, p.IntervalDays, p.StartDate, p.EndDate, p.OwnerID, p.Notes, p.UpdatedBy,
-		p.ID, p.Version, domain.StatusActive,
-	).Scan(&p.Version, &p.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return errs.Conflict("plan was modified, archived, or version mismatch")
+RETURNING id,patient_id,name,interval_days,start_date,end_date,owner_id,status,notes,version,created_at,updated_at,created_by,updated_by`,
+			p.Name, p.IntervalDays, p.StartDate, p.EndDate, p.OwnerID, p.Notes, p.UpdatedBy,
+			p.ID, p.Version, domain.StatusActive,
+		).Scan(&p.ID, &p.PatientID, &p.Name, &p.IntervalDays, &p.StartDate, &p.EndDate, &p.OwnerID,
+			&p.Status, &p.Notes, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.CreatedBy, &p.UpdatedBy)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errs.Conflict("plan was modified, archived, or version mismatch")
+			}
+			return pgErr(err)
 		}
-		return pgErr(err)
-	}
-	return nil
+
+		rows, err := q.QueryContext(ctx, `SELECT id,planned_date,status FROM tasks WHERE plan_id=$1 ORDER BY planned_date,id FOR UPDATE`, p.ID)
+		if err != nil {
+			return pgErr(err)
+		}
+		type existingTask struct {
+			id     int64
+			date   time.Time
+			status string
+		}
+		var mutable []existingTask
+		completedDates := map[string]bool{}
+		for rows.Next() {
+			var t existingTask
+			if err := rows.Scan(&t.id, &t.date, &t.status); err != nil {
+				rows.Close()
+				return pgErr(err)
+			}
+			if t.status == domain.TaskCompleted {
+				completedDates[t.date.Format("2006-01-02")] = true
+			} else if t.status != domain.TaskCancelled {
+				mutable = append(mutable, t)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return pgErr(err)
+		}
+		var desired []domain.Task
+		for _, t := range generated {
+			key := t.PlannedDate.Format("2006-01-02")
+			if completedDates[key] {
+				delete(completedDates, key)
+				continue
+			}
+			desired = append(desired, t)
+		}
+		n := len(mutable)
+		if len(desired) < n {
+			n = len(desired)
+		}
+		for i := 0; i < n; i++ {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET planned_date=$1,owner_id=$2,status=$3,updated_at=now(),version=version+1 WHERE id=$4`, desired[i].PlannedDate, p.OwnerID, domain.TaskPending, mutable[i].id); err != nil {
+				return pgErr(err)
+			}
+		}
+		for _, t := range mutable[n:] {
+			if _, err := q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1 WHERE id=$2`, domain.TaskCancelled, t.id); err != nil {
+				return pgErr(err)
+			}
+		}
+		for _, src := range desired[n:] {
+			var id int64
+			if err := q.QueryRowContext(ctx, `INSERT INTO tasks(plan_id,patient_id,owner_id,planned_date,status) VALUES($1,$2,$3,$4,$5) RETURNING id`, p.ID, p.PatientID, p.OwnerID, src.PlannedDate, domain.TaskPending).Scan(&id); err != nil {
+				return pgErr(err)
+			}
+			if err := setEntityTags(ctx, q, "task", id, p.Tags); err != nil {
+				return err
+			}
+		}
+		allRows, err := q.QueryContext(ctx, `SELECT id FROM tasks WHERE plan_id=$1`, p.ID)
+		if err != nil {
+			return pgErr(err)
+		}
+		var ids []int64
+		for allRows.Next() {
+			var id int64
+			if err := allRows.Scan(&id); err != nil {
+				allRows.Close()
+				return pgErr(err)
+			}
+			ids = append(ids, id)
+		}
+		if err := allRows.Close(); err != nil {
+			return pgErr(err)
+		}
+		for _, id := range ids {
+			if err := setEntityTags(ctx, q, "task", id, p.Tags); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),
-version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`,
-		domain.StatusArchived, op, id, version)
-	if err != nil {
+	return s.inTx(ctx, func(q DBTX) error {
+		res, err := q.ExecContext(ctx, `UPDATE plans SET status=$1,updated_by=$2,updated_at=now(),
+version=version+1 WHERE id=$3 AND version=$4 AND status<>$1`, domain.StatusArchived, op, id, version)
+		if err != nil {
+			return pgErr(err)
+		}
+		if err := checkRows(res, "plan"); err != nil {
+			return err
+		}
+		_, err = q.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
+WHERE plan_id=$2 AND status NOT IN ($1,$3)`, domain.TaskCancelled, id, domain.TaskCompleted)
 		return pgErr(err)
-	}
-	return checkRows(res, "plan")
+	})
 }
 
 func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Plan, int, error) {
@@ -302,7 +419,16 @@ ORDER BY id DESC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), args...)
 		}
 		items = append(items, p)
 	}
-	return items, total, pgErr(rows.Err())
+	if err := pgErr(rows.Err()); err != nil {
+		return nil, 0, err
+	}
+	for k := range items {
+		items[k].Tags, err = planTags(ctx, s.db, items[k].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return items, total, nil
 }
 
 func (s *Store) GetTask(ctx context.Context, id int64) (*domain.Task, error) {
@@ -354,8 +480,8 @@ func (s *Store) ListTasks(ctx context.Context, f domain.TaskFilter) ([]domain.Ta
 			i++
 		}
 		where = append(where, fmt.Sprintf(
-			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s))",
-			strings.Join(ph, ",")))
+			"t.id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id WHERE g.name IN (%s) GROUP BY tt.task_id HAVING COUNT(DISTINCT g.name)=%d)",
+			strings.Join(ph, ","), len(f.Tags)))
 	}
 	if f.HasOpenAlert {
 		where = append(where, "t.id IN (SELECT a.task_id FROM alerts a WHERE a.status IN ('pending','acknowledged'))")
@@ -399,13 +525,17 @@ ORDER BY t.planned_date ASC,t.id ASC LIMIT $`+itoa(i)+` OFFSET $`+itoa(i+1), arg
 func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec *domain.Record, metrics []domain.MetricValue, alerts []domain.Alert) error {
 	return s.inTx(ctx, func(q DBTX) error {
 		var patientID int64
-		var status string
-		err := q.QueryRowContext(ctx, `SELECT patient_id,status FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&patientID, &status)
+		var status, planStatus, patientStatus string
+		err := q.QueryRowContext(ctx, `SELECT t.patient_id,t.status,p.status,pa.status FROM tasks t
+JOIN plans p ON p.id=t.plan_id JOIN patients pa ON pa.id=t.patient_id WHERE t.id=$1 FOR UPDATE OF t`, taskID).Scan(&patientID, &status, &planStatus, &patientStatus)
 		if err != nil {
 			return pgErr(err)
 		}
-		if status == domain.TaskCompleted {
-			return errs.Conflict("task already completed; duplicate submission rejected")
+		if status != domain.TaskPending && status != domain.TaskOverdue {
+			return errs.Conflict("task in status %s cannot be completed", status)
+		}
+		if planStatus != domain.StatusActive || patientStatus != domain.StatusActive {
+			return errs.Conflict("task belongs to an archived patient or plan")
 		}
 		err = q.QueryRowContext(ctx, `INSERT INTO records (task_id,result,contact_method,next_suggestion,created_by)
 VALUES ($1,$2,$3,$4,$5) RETURNING id,created_at`,
@@ -456,9 +586,10 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,version,created_at,updated_
 }
 
 func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET status=$1,updated_at=now(),version=version+1
-WHERE status=$2 AND planned_date<$3`,
-		domain.TaskOverdue, domain.TaskPending, cutoff)
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks t SET status=$1,updated_at=now(),version=t.version+1
+FROM plans p,patients pa WHERE t.plan_id=p.id AND t.patient_id=pa.id AND t.status=$2 AND t.planned_date<$3
+AND p.status=$4 AND pa.status=$4`,
+		domain.TaskOverdue, domain.TaskPending, cutoff, domain.StatusActive)
 	if err != nil {
 		return 0, pgErr(err)
 	}
@@ -467,6 +598,13 @@ WHERE status=$2 AND planned_date<$3`,
 }
 
 func (s *Store) ListRecords(ctx context.Context, taskID int64) ([]domain.Record, error) {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1)`, taskID).Scan(&exists); err != nil {
+		return nil, pgErr(err)
+	}
+	if !exists {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,result,contact_method,next_suggestion,
 created_at,created_by FROM records WHERE task_id=$1 ORDER BY id DESC`, taskID)
 	if err != nil {
@@ -505,8 +643,8 @@ func (s *Store) Stats(ctx context.Context, from, to time.Time) (*domain.Stats, e
 	st := &domain.Stats{From: from, To: to}
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE status=$1),
 COUNT(*) FILTER (WHERE status=$2),COUNT(*) FILTER (WHERE status=$3)
-FROM tasks WHERE planned_date BETWEEN $4 AND $5`,
-		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to,
+FROM tasks WHERE planned_date BETWEEN $4 AND $5 AND status<>$6`,
+		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to, domain.TaskCancelled,
 	).Scan(&st.Total, &st.Completed, &st.Overdue, &st.Pending)
 	if err != nil {
 		return nil, pgErr(err)
@@ -516,8 +654,8 @@ FROM tasks WHERE planned_date BETWEEN $4 AND $5`,
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT owner_id,COUNT(*),COUNT(*) FILTER (WHERE status=$1),
 COUNT(*) FILTER (WHERE status=$2),COUNT(*) FILTER (WHERE status=$3)
-FROM tasks WHERE planned_date BETWEEN $4 AND $5 GROUP BY owner_id ORDER BY COUNT(*) DESC`,
-		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to)
+FROM tasks WHERE planned_date BETWEEN $4 AND $5 AND status<>$6 GROUP BY owner_id ORDER BY COUNT(*) DESC`,
+		domain.TaskCompleted, domain.TaskOverdue, domain.TaskPending, from, to, domain.TaskCancelled)
 	if err != nil {
 		return nil, pgErr(err)
 	}
@@ -837,12 +975,9 @@ WHERE id=$2 AND version=$3 AND status=$4`,
 		if err := checkRows(res, "alert"); err != nil {
 			return err
 		}
-		// Audit log. The prior level is captured into prevLevel for the
-		// to_level field; from_level is left unset on status operations.
-		var fromLevel string
 		if _, err := q.ExecContext(ctx, `INSERT INTO alert_logs
 (alert_id,action,from_status,to_status,from_level,to_level,operator,note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-			id, action, prevStatus, toStatus, fromLevel, prevLevel, op, note); err != nil {
+			id, action, prevStatus, toStatus, prevLevel, prevLevel, op, note); err != nil {
 			return pgErr(err)
 		}
 		return nil
@@ -858,6 +993,13 @@ func (s *Store) ResolveAlert(ctx context.Context, id int64, version int, op, not
 }
 
 func (s *Store) ListAlertLogs(ctx context.Context, alertID int64) ([]domain.AlertLog, error) {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM alerts WHERE id=$1)`, alertID).Scan(&exists); err != nil {
+		return nil, pgErr(err)
+	}
+	if !exists {
+		return nil, errs.NotFound("alert %d not found", alertID)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,alert_id,action,from_status,to_status,from_level,to_level,operator,note,created_at
 FROM alert_logs WHERE alert_id=$1 ORDER BY id ASC`, alertID)
 	if err != nil {
@@ -905,9 +1047,7 @@ FROM alerts WHERE `+whereSQL,
 	if err != nil {
 		return nil, pgErr(err)
 	}
-	// Unprocessed should count pending + acknowledged (alerts not yet
-	// resolved); resolved alerts are also folded in here.
-	st.Unprocessed = st.Pending + st.Acknowledged + st.Resolved
+	st.Unprocessed = st.Pending + st.Acknowledged
 
 	rows, err := s.db.QueryContext(ctx, `SELECT level,COUNT(*) FROM alerts WHERE `+
 		whereSQL+` GROUP BY level ORDER BY level ASC`, args...)

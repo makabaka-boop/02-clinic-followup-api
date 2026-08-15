@@ -46,6 +46,9 @@ func (s *Service) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	if err := validatePatient(p); err != nil {
 		return err
 	}
+	if p.Status != domain.StatusActive && p.Status != domain.StatusArchived {
+		return errs.Validation("status must be %q or %q", domain.StatusActive, domain.StatusArchived)
+	}
 	return s.store.UpdatePatient(ctx, p)
 }
 
@@ -101,7 +104,15 @@ func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
 	if p.EndDate.Before(p.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
-	return s.store.UpdatePlan(ctx, p)
+	tasks := GenerateTasks(p)
+	if len(tasks) == 0 {
+		return errs.Validation("plan produces no tasks; check date range and interval")
+	}
+	if len(tasks) > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", len(tasks), domain.MaxGeneratedTasks)
+	}
+	p.Tags = normaliseTags(p.Tags)
+	return s.store.UpdatePlan(ctx, p, tasks)
 }
 
 func validatePlan(p *domain.Plan) error {
