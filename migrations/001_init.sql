@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS plan_tags (
+    plan_id  BIGINT  NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    tag_id   BIGINT  NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,
+    PRIMARY KEY (plan_id, tag_id)
+);
+
 CREATE TABLE IF NOT EXISTS task_tags (
     task_id  BIGINT  NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     tag_id   BIGINT  NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,

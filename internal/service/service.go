@@ -45,6 +45,19 @@ func (s *Service) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	if err := validatePatient(p); err != nil {
 		return err
 	}
+	if p.Status != domain.StatusActive && p.Status != domain.StatusArchived {
+		return errs.Validation("status must be %q or %q", domain.StatusActive, domain.StatusArchived)
+	}
+	current, err := s.store.GetPatient(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	if current.Status == domain.StatusArchived {
+		return errs.Conflict("archived patient cannot be updated")
+	}
+	if p.Status != current.Status {
+		return errs.Validation("status cannot be changed by PATCH; use the archive endpoint")
+	}
 	return s.store.UpdatePatient(ctx, p)
 }
 
@@ -81,6 +94,9 @@ func (s *Service) CreatePlan(ctx context.Context, plan *domain.Plan) error {
 	if plan.EndDate.Before(plan.StartDate) {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
+	if n := generatedTaskCount(plan); n > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+	}
 	tasks := GenerateTasks(plan)
 	if len(tasks) == 0 {
 		return errs.Validation("plan produces no tasks; check date range and interval")
@@ -94,13 +110,15 @@ func (s *Service) CreatePlan(ctx context.Context, plan *domain.Plan) error {
 }
 
 func (s *Service) UpdatePlan(ctx context.Context, p *domain.Plan) error {
-	if err := validatePlan(p); err != nil {
+	if err := validatePlanChange(p); err != nil {
 		return err
 	}
-	if p.EndDate.Before(p.StartDate) {
-		return errs.Validation("end_date must not be earlier than start_date")
+	result, err := s.store.ApplyPlanChange(ctx, p.ID, p, p.UpdatedBy, "plan updated via PATCH")
+	if err != nil {
+		return err
 	}
-	return s.store.UpdatePlan(ctx, p)
+	*p = *result.Plan
+	return nil
 }
 
 func (s *Service) PreviewPlanChange(ctx context.Context, p *domain.Plan) (*domain.PlanChangePreview, error) {
@@ -146,7 +164,18 @@ func validatePlanChange(p *domain.Plan) error {
 		return errs.Validation("end_date must not be earlier than start_date")
 	}
 	p.Tags = normaliseTags(p.Tags)
+	if n := generatedTaskCount(p); n > domain.MaxGeneratedTasks {
+		return errs.Validation("plan generates %d tasks, exceeding the limit of %d", n, domain.MaxGeneratedTasks)
+	}
 	return nil
+}
+
+func generatedTaskCount(p *domain.Plan) int {
+	if p.IntervalDays <= 0 || p.EndDate.Before(p.StartDate) {
+		return 0
+	}
+	days := int((truncateDate(p.EndDate).Unix() - truncateDate(p.StartDate).Unix()) / 86400)
+	return days/p.IntervalDays + 1
 }
 
 func validatePlan(p *domain.Plan) error {

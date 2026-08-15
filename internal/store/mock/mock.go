@@ -130,6 +130,9 @@ func (s *Store) UpdatePatient(ctx context.Context, p *domain.Patient) error {
 	if cur.Version != p.Version {
 		return errs.Conflict("patient was modified by another user (version mismatch)")
 	}
+	if cur.Status == domain.StatusArchived {
+		return errs.Conflict("archived patient cannot be updated")
+	}
 	p.Version = cur.Version + 1
 	p.UpdatedAt = s.now()
 	p.CreatedAt, p.CreatedBy = cur.CreatedAt, cur.CreatedBy
@@ -157,6 +160,18 @@ func (s *Store) ArchivePatient(ctx context.Context, id int64, version int, op st
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	for _, p := range s.plans {
+		if p.PatientID == id && p.Status != domain.StatusArchived {
+			p.Status, p.UpdatedBy, p.UpdatedAt = domain.StatusArchived, op, cur.UpdatedAt
+			p.Version++
+		}
+	}
+	for _, t := range s.tasks {
+		if t.PatientID == id && t.Status != domain.TaskCompleted && t.Status != domain.TaskCancelled {
+			t.Status, t.UpdatedAt = domain.TaskCancelled, cur.UpdatedAt
+			t.Version++
+		}
+	}
 	return nil
 }
 
@@ -344,10 +359,12 @@ func (s *Store) ApplyPlanChange(ctx context.Context, planID int64, proposed *dom
 	for _, c := range preview.ToAdjust {
 		if t := s.tasks[c.TaskID]; t != nil {
 			t.PlannedDate, t.OwnerID = c.PlannedDate, pp.OwnerID
+			t.Status = domain.TaskPending
 			t.Version++
 			t.UpdatedAt = now
 			s.ensureTags(pp.Tags)
 			s.tTags[t.ID] = tagSet(pp.Tags)
+			t.Tags = append([]string(nil), pp.Tags...)
 			result.Adjusted = append(result.Adjusted, *t)
 		}
 	}
@@ -405,6 +422,12 @@ func (s *Store) ArchivePlan(ctx context.Context, id int64, version int, op strin
 	cur.Version++
 	cur.UpdatedBy = op
 	cur.UpdatedAt = s.now()
+	for _, t := range s.tasks {
+		if t.PlanID == id && t.Status != domain.TaskCompleted && t.Status != domain.TaskCancelled {
+			t.Status, t.UpdatedAt = domain.TaskCancelled, cur.UpdatedAt
+			t.Version++
+		}
+	}
 	return nil
 }
 
@@ -429,7 +452,9 @@ func (s *Store) ListPlans(ctx context.Context, f domain.PlanFilter) ([]domain.Pl
 	st, en := pageBounds(total, f.Page, f.PerPage)
 	out := make([]domain.Plan, 0, en-st)
 	for _, p := range sel[st:en] {
-		out = append(out, *p)
+		cp := *p
+		cp.Tags = cloneStrs(p.Tags)
+		out = append(out, cp)
 	}
 	return out, total, nil
 }
@@ -495,8 +520,14 @@ func (s *Store) CompleteTask(ctx context.Context, taskID int64, version int, rec
 	if !ok {
 		return errs.NotFound("task %d not found", taskID)
 	}
-	if t.Status == domain.TaskCompleted {
-		return errs.Conflict("task already completed; duplicate submission rejected")
+	if t.Status != domain.TaskPending && t.Status != domain.TaskOverdue {
+		return errs.Conflict("task in status %s cannot be completed", t.Status)
+	}
+	if p := s.plans[t.PlanID]; p == nil || p.Status != domain.StatusActive {
+		return errs.Conflict("task belongs to an archived plan")
+	}
+	if p := s.patients[t.PatientID]; p == nil || p.Status != domain.StatusActive {
+		return errs.Conflict("task belongs to an archived patient")
 	}
 	if t.Version != version {
 		return errs.Conflict("task was modified by another user (version mismatch)")
@@ -519,7 +550,9 @@ func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, er
 	defer s.mu.Unlock()
 	n := 0
 	for _, t := range s.tasks {
-		if t.Status == domain.TaskPending && t.PlannedDate.Before(cutoff) {
+		plan := s.plans[t.PlanID]
+		patient := s.patients[t.PatientID]
+		if t.Status == domain.TaskPending && plan != nil && plan.Status == domain.StatusActive && patient != nil && patient.Status == domain.StatusActive && t.PlannedDate.Before(cutoff) {
 			t.Status = domain.TaskOverdue
 			t.Version++
 			t.UpdatedAt = s.now()
@@ -532,6 +565,9 @@ func (s *Store) BatchMarkOverdue(ctx context.Context, cutoff time.Time) (int, er
 func (s *Store) ListRecords(ctx context.Context, taskID int64) ([]domain.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.tasks[taskID]; !ok {
+		return nil, errs.NotFound("task %d not found", taskID)
+	}
 	var items []domain.Record
 	for _, r := range s.records {
 		if r.TaskID == taskID {

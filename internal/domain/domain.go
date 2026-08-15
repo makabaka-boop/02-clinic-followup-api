@@ -288,6 +288,9 @@ func BuildPlanChangePreview(current, proposed *Plan, tasks []Task, today time.Ti
 	usedTask := make([]bool, len(tasks))
 	// Same-date tasks are retained and only owner/tags changes are applied.
 	for i := range tasks {
+		if tasks[i].Status == TaskCancelled {
+			continue
+		}
 		if tasks[i].Status == TaskCompleted {
 			key := dateOnly(tasks[i].PlannedDate).Format("2006-01-02")
 			for _, gi := range byDate[key] {
@@ -326,7 +329,7 @@ func BuildPlanChangePreview(current, proposed *Plan, tasks []Task, today time.Ti
 	}
 	var remainingTasks []int
 	for i := range tasks {
-		if usedTask[i] || tasks[i].Status == TaskCompleted {
+		if usedTask[i] || tasks[i].Status == TaskCompleted || tasks[i].Status == TaskCancelled {
 			continue
 		}
 		if dateOnly(tasks[i].PlannedDate).Before(start) || dateOnly(tasks[i].PlannedDate).After(end) {

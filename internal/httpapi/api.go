@@ -84,6 +84,17 @@ type patientReq struct {
 	Version   int      `json:"version"`
 }
 
+type patientPatchReq struct {
+	Name      *string   `json:"name"`
+	Phone     *string   `json:"phone"`
+	Gender    *string   `json:"gender"`
+	BirthDate *string   `json:"birth_date"`
+	Notes     *string   `json:"notes"`
+	Status    *string   `json:"status"`
+	Tags      *[]string `json:"tags"`
+	Version   *int      `json:"version"`
+}
+
 func (h *Handler) createPatient(w http.ResponseWriter, r *http.Request) {
 	var req patientReq
 	if err := decode(r, &req); err != nil {
@@ -126,21 +137,47 @@ func (h *Handler) updatePatient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	var req patientReq
+	var req patientPatchReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	bd, err := parseDate(req.BirthDate)
+	if req.Version == nil {
+		writeErr(w, errs.Invalid("version is required"))
+		return
+	}
+	p, err := h.svc.Store().GetPatient(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	p := &domain.Patient{
-		ID: id, Name: req.Name, Phone: req.Phone, Gender: req.Gender, BirthDate: ptrTime(bd),
-		Notes: req.Notes, Status: req.Status, Tags: req.Tags, Version: req.Version,
-		UpdatedBy: operator(r),
+	if req.Name != nil {
+		p.Name = *req.Name
 	}
+	if req.Phone != nil {
+		p.Phone = *req.Phone
+	}
+	if req.Gender != nil {
+		p.Gender = *req.Gender
+	}
+	if req.BirthDate != nil {
+		bd, err := parseDate(*req.BirthDate)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		p.BirthDate = ptrTime(bd)
+	}
+	if req.Notes != nil {
+		p.Notes = *req.Notes
+	}
+	if req.Status != nil {
+		p.Status = *req.Status
+	}
+	if req.Tags != nil {
+		p.Tags = *req.Tags
+	}
+	p.Version, p.UpdatedBy = *req.Version, operator(r)
 	if err := h.svc.UpdatePatient(r.Context(), p); err != nil {
 		writeErr(w, err)
 		return
@@ -256,12 +293,11 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	plan, err := buildPlan(&req)
+	plan, err := h.buildChangePlan(r.Context(), id, &req)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	plan.ID = id
 	plan.UpdatedBy = operator(r)
 	if err := h.svc.UpdatePlan(r.Context(), plan); err != nil {
 		writeErr(w, err)
@@ -388,9 +424,16 @@ func (h *Handler) listPlans(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
 	f := domain.PlanFilter{
-		PatientID: int64(atoiDefault(q.Get("patient_id"), 0)),
-		OwnerID:   q.Get("owner_id"), Status: q.Get("status"),
+		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		Page: page, PerPage: perPage,
+	}
+	if raw := q.Get("patient_id"); raw != "" {
+		id, err := parsePositiveInt64(raw, "patient_id")
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		f.PatientID = id
 	}
 	items, total, err := h.svc.Store().ListPlans(r.Context(), f)
 	if err != nil {
@@ -433,12 +476,32 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, perPage := pagination(r)
-	from, _ := parseDate(q.Get("planned_from"))
-	to, _ := parseDate(q.Get("planned_to"))
+	from, err := parseDate(q.Get("planned_from"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	to, err := parseDate(q.Get("planned_to"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		writeErr(w, errs.Invalid("planned_from must not be later than planned_to"))
+		return
+	}
 	f := domain.TaskFilter{
-		PlanID: int64(atoiDefault(q.Get("plan_id"), 0)), OwnerID: q.Get("owner_id"), Status: q.Get("status"),
+		OwnerID: q.Get("owner_id"), Status: q.Get("status"),
 		PlannedFrom: from, PlannedTo: to,
 		Tags: parseTags(q.Get("tags")), Page: page, PerPage: perPage,
+	}
+	if raw := q.Get("plan_id"); raw != "" {
+		id, err := parsePositiveInt64(raw, "plan_id")
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		f.PlanID = id
 	}
 	items, total, err := h.svc.Store().ListTasks(r.Context(), f)
 	if err != nil {
@@ -523,6 +586,10 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	if from.IsZero() || to.IsZero() {
 		writeErr(w, errs.Invalid("from and to query parameters are required (YYYY-MM-DD)"))
+		return
+	}
+	if from.After(to) {
+		writeErr(w, errs.Invalid("from must not be later than to"))
 		return
 	}
 	st, err := h.svc.Store().Stats(r.Context(), from, to)
@@ -618,6 +685,14 @@ func atoiDefault(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+func parsePositiveInt64(raw, name string) (int64, error) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, errs.Invalid("%s must be a positive integer", name)
+	}
+	return n, nil
 }
 
 func ptrTime(t time.Time) *time.Time {
